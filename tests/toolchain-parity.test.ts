@@ -28,11 +28,11 @@ describe("toolchain declaration parity", () => {
 
   for (const [name, file, before, after] of [
     ["Node major", ".mise.toml", 'node = "22.', 'node = "24.'],
-    ["pnpm major", ".mise.toml", 'pnpm = "10.', 'pnpm = "11.'],
+    ["pnpm major", ".mise.toml", 'pnpm = "12.', 'pnpm = "11.'],
     ["Biome pin", ".mise.toml", 'biome = "2.6.8"', 'biome = "2.6.7"'],
     ["actionlint pin", ".mise.toml", 'actionlint = "1.7.7"', 'actionlint = "1.7.8"'],
     ["CI Node", ".github/actions/setup/action.yml", "node-version: 22", "node-version: 24"],
-    ["CI pnpm", ".github/actions/setup/action.yml", "version: 10", "version: 11"],
+    ["CI pnpm", ".github/actions/setup/action.yml", "version: 12", "version: 11"],
     ["Biome package", "package.json", '"@biomejs/biome": "2.6.8"', '"@biomejs/biome": "2.6.9"'],
     ["Biome schema", "biome.json", "/2.6.8/", "/2.6.7/"],
     ["Biome lock", "pnpm-lock.yaml", "specifier: 2.6.8", "specifier: 2.6.7"],
@@ -148,7 +148,7 @@ describe("toolchain declaration parity", () => {
   });
 
   for (const [key, value] of [
-    ["version", "10"],
+    ["version", "12"],
     ["node-version", "22"],
   ]) {
     it(`ignores ${key} environment variables in the setup step`, () => {
@@ -193,8 +193,8 @@ describe("toolchain declaration parity", () => {
     );
 
     const withFirstSetup = sources[".github/actions/setup/action.yml"].replace(
-      "    - name: Setup pnpm\n      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1\n      with:\n        version: 10\n",
-      "    - with:\n        version: 10\n      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1\n",
+      "    - name: Setup pnpm\n      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1\n      with:\n        version: 12\n",
+      "    - with:\n        version: 12\n      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1\n",
     );
     assert.notEqual(withFirstSetup, sources[".github/actions/setup/action.yml"]);
     assert.doesNotThrow(() =>
@@ -207,7 +207,7 @@ describe("toolchain declaration parity", () => {
 
   it("rejects missing scoped version even when an unrelated step declares it", () => {
     const sources = readToolchainSources(root);
-    const setup = `${sources[".github/actions/setup/action.yml"].replace("        version: 10\n", "")}\n    - name: Unrelated step\n      uses: example/other@0123456789abcdef0123456789abcdef01234567\n      with:\n        version: 10\n`;
+    const setup = `${sources[".github/actions/setup/action.yml"].replace("        version: 12\n", "")}\n    - name: Unrelated step\n      uses: example/other@0123456789abcdef0123456789abcdef01234567\n      with:\n        version: 12\n`;
 
     assert.throws(
       () =>
