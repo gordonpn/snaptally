@@ -304,7 +304,7 @@ jobs:
         if: steps.check-credentials.outputs.configured == 'true'
         uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 12
 
       - name: Setup Node.js
         if: steps.check-credentials.outputs.configured == 'true'
