@@ -55,14 +55,35 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      REVIEW_GATEWAY_TOKEN: ${{ secrets.REVIEW_GATEWAY_TOKEN }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
     steps:
       - name: Validate required reviewer configuration
-        run: ': "${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY is required}" "${GITHUB_TOKEN:?GITHUB_TOKEN is required}" "${DEEPSEEK_API_BASE:?DEEPSEEK_API_BASE is required}"; case "$DEEPSEEK_API_BASE" in https://?*) ;; *) exit 1 ;; esac'
+        run: ': "${GITHUB_TOKEN:?GITHUB_TOKEN is required}"; if [ -z "${REVIEW_GATEWAY_TOKEN:-}" ]; then : "${DEEPSEEK_API_KEY:?REVIEW_GATEWAY_TOKEN or DEEPSEEK_API_KEY is required}" "${DEEPSEEK_API_BASE:?DEEPSEEK_API_BASE is required}"; case "$DEEPSEEK_API_BASE" in https://?*) ;; *) exit 1 ;; esac; fi'
         env:
+          REVIEW_GATEWAY_TOKEN: ${{ secrets.REVIEW_GATEWAY_TOKEN }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEEPSEEK_API_BASE: ${{ vars.DEEPSEEK_API_BASE }}
-      - name: PR Agent Action
+      - name: PR Agent Action (Gateway)
+        if: env.REVIEW_GATEWAY_TOKEN != ''
+        uses: The-PR-Agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b # v0.50.0
+        env:
+          CONFIG__MODEL: "openai/fast"
+          CONFIG__FALLBACK_MODELS: "[]"
+          CONFIG__MAX_MODEL_TOKENS: "128000"
+          CONFIG__CUSTOM_MODEL_MAX_TOKENS: "128000"
+          DEEPSEEK_API_KEY: ""
+          OPENAI_KEY: ""
+          OPENAI__KEY: ${{ secrets.REVIEW_GATEWAY_TOKEN }}
+          OPENAI__API_BASE: "https://shunt-shim.gordon-pn.com/v1"
+          GITHUB_ACTION_CONFIG__HANDLE_PUSH_TRIGGER: "true"
+          GITHUB_ACTION_CONFIG__PUSH_COMMANDS: '["/review"]'
+          GITHUB_ACTION_CONFIG__PUSH_TRIGGER_IGNORE_MERGE_COMMITS: "false"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: PR Agent Action (Direct DeepSeek fallback)
+        if: env.REVIEW_GATEWAY_TOKEN == ''
         uses: The-PR-Agent/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b # v0.50.0
         env:
           CONFIG.MODEL: "deepseek/deepseek-chat"

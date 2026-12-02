@@ -685,6 +685,11 @@ beginning with `/review` (plus `/describe`, `/improve`, or `/ask` for PR-Agent).
 Both workflows use a read-only `authorize` job checked out from `base.sha` on
 `pull_request` (or the default branch on `issue_comment`) before any
 secret-bearing job runs, serialize reviews per PR with cancellation disabled, and
-validate `DEEPSEEK_API_KEY`, `GITHUB_TOKEN`, and `DEEPSEEK_API_BASE` (HTTPS URL)
-before invocation. PR-Agent requires `handle_push_trigger` and `/review` push
-commands to review synchronized commits.
+prefer `REVIEW_GATEWAY_TOKEN` to route requests through
+`https://shunt-shim.gordon-pn.com/v1` (`fast` for DeepSeek Review and
+`openai/fast` for PR-Agent). When `REVIEW_GATEWAY_TOKEN` is absent, both
+workflows fall back to `DEEPSEEK_API_KEY` against HTTPS `DEEPSEEK_API_BASE`.
+Before invocation, both validate `GITHUB_TOKEN` plus either
+`REVIEW_GATEWAY_TOKEN` or (`DEEPSEEK_API_KEY` and HTTPS `DEEPSEEK_API_BASE`).
+PR-Agent requires `handle_push_trigger` and `/review` push commands to review
+synchronized commits.
