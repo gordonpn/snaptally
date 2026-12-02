@@ -68,7 +68,7 @@ jobs:
       - name: DeepSeek Code Review
         uses: hustcer/deepseek-review@15a228bf15e01ef1f4d195eab4febbd7809dd2ed # v1
         with:
-          chat-token: ${{ env.REVIEW_GATEWAY_TOKEN || secrets.DEEPSEEK_API_KEY }}
+          chat-token: ${{ env.REVIEW_GATEWAY_TOKEN != '' && env.REVIEW_GATEWAY_TOKEN || secrets.DEEPSEEK_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           base-url: ${{ env.REVIEW_GATEWAY_TOKEN != '' && 'https://shunt-shim.gordon-pn.com/v1' || vars.DEEPSEEK_API_BASE }}
           model: ${{ env.REVIEW_GATEWAY_TOKEN != '' && 'fast' || 'deepseek-v4-flash' }}

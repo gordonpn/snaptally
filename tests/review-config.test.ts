@@ -24,10 +24,12 @@ for (const workflow of ["pr-agent", "deepseek-review"]) {
       new URL(`../.github/workflows/${workflow}.yml`, import.meta.url),
       "utf8",
     );
-    assert.match(source, /REVIEW_GATEWAY_TOKEN/);
+    assert.match(source, /REVIEW_GATEWAY_TOKEN != ''/);
     assert.match(source, /https:\/\/shunt-shim\.gordon-pn\.com\/v1/);
 
-    const command = source.match(/run: '(.+)'/u)?.[1];
+    const command = source.match(
+      /Validate required reviewer configuration[\s\S]*?run: '(.+)'/u,
+    )?.[1];
     assert.ok(command);
 
     for (const gatewayToken of [undefined, ""]) {
