@@ -687,10 +687,14 @@ Both workflows use a read-only `authorize` job checked out from `base.sha` on
 secret-bearing job runs, serialize reviews per PR with cancellation disabled, and
 prefer `REVIEW_GATEWAY_TOKEN` to route requests through
 `https://shunt-shim.gordon-pn.com/v1` (`fast` for DeepSeek Review and
-`openai/fast` for PR-Agent). When `REVIEW_GATEWAY_TOKEN` is absent, both
+`openai/fast` for PR-Agent, whose LiteLLM provider prefix is removed before
+the gateway request). When `REVIEW_GATEWAY_TOKEN` is absent or empty, both
 workflows fall back to `DEEPSEEK_API_KEY` against HTTPS `DEEPSEEK_API_BASE`;
 when `REVIEW_GATEWAY_TOKEN` is configured, gateway errors fail closed rather than
 silently bypassing `shunt-shim`. Before invocation, both validate
 `GITHUB_TOKEN` plus either `REVIEW_GATEWAY_TOKEN` or (`DEEPSEEK_API_KEY` and
 HTTPS `DEEPSEEK_API_BASE`). PR-Agent requires `handle_push_trigger` and
 `/review` push commands to review synchronized commits.
+Only the routing boolean is shared at job scope. Provider credentials are scoped
+to validation and the selected reviewer step; gateway review steps do not inherit
+the direct DeepSeek credential.
