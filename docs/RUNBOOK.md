@@ -698,3 +698,8 @@ HTTPS `DEEPSEEK_API_BASE`). PR-Agent requires `handle_push_trigger` and
 Only the routing boolean is shared at job scope. Provider credentials are scoped
 to validation and the selected reviewer step; gateway review steps do not inherit
 the direct DeepSeek credential.
+Before setting `REVIEW_GATEWAY_TOKEN`, deploy the gateway with client-labeled
+token support and provision its matching `snaptally:<token>` entry in
+`GATEWAY_TOKENS`. Configure the repository secret only after those prerequisites
+are complete; otherwise reviews fail until provisioning finishes or the secret
+is removed.
