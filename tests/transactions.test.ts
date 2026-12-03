@@ -240,6 +240,20 @@ describe("isValidPayload", () => {
       isValidPayload({ ...validPayload, currency: "TWD", fx_rate: "0.03" }),
       false,
     );
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "TWD", gross_amount: 2, fx_rate: 1e308 }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "VND",
+        gross_amount: -50_000,
+        reimbursement: 0,
+        fx_rate: 0.0000395,
+      }),
+      true,
+    );
   });
 
   it("rejects invalid currency fields when provided", () => {

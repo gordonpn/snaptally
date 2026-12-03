@@ -129,6 +129,34 @@ export function convertToUsd(
   return roundHalfAwayFromZero(amount * fxRate, 2);
 }
 
+/**
+ * Formats a stored activity amount in its own currency.
+ * USD keeps the bare dollar sign. Other currencies keep their code.
+ * Zero-decimal currencies do not use a dollar sign or cent places.
+ */
+export function formatStoredAmount(
+  amount: number,
+  currency: string | null | undefined,
+  incomePositive = false,
+): string {
+  const upper = typeof currency === "string" ? currency.trim().toUpperCase() : "";
+  const resolved = isSupportedCurrency(upper) ? upper : null;
+  const zeroDecimal = resolved !== null && isZeroDecimalCurrency(resolved);
+  const digits = zeroDecimal ? Math.abs(amount).toFixed(0) : Math.abs(amount).toFixed(2);
+  const sign = amount < 0 ? "-" : incomePositive && amount > 0 ? "+" : "";
+  if (resolved === null) {
+    const label = upper.length > 0 ? upper : "USD";
+    return label === "USD" ? `${sign}$${digits}` : `${label} ${sign}${digits}`;
+  }
+  if (resolved === "USD") {
+    return `${sign}$${digits}`;
+  }
+  if (zeroDecimal) {
+    return `${resolved} ${sign}${digits}`;
+  }
+  return `${resolved} ${sign}$${digits}`;
+}
+
 export const DEFAULT_FREQUENT_MERCHANTS: readonly string[] = [
   "Amazon Cafeteria",
   "Amazon",

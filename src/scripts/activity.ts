@@ -1,3 +1,4 @@
+import { formatStoredAmount } from "../config/intake.ts";
 import {
   formatDateHeading,
   formatMonthName,
@@ -204,6 +205,14 @@ export function activityView() {
 
     formatTime(createdAt?: string): string {
       return formatTransactionTime(createdAt);
+    },
+
+    formatActivityAmount(tx: ActivityTransaction): string {
+      return formatStoredAmount(tx.net_spend, tx.currency, tx.parent_bucket === "Income");
+    },
+
+    formatActivityGross(tx: ActivityTransaction): string {
+      return formatStoredAmount(tx.gross_amount, tx.currency, false);
     },
 
     async fetchTransactions(reset: boolean): Promise<void> {

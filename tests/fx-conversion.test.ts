@@ -13,7 +13,7 @@ import {
 } from "../functions/api/transactions.ts";
 import insertTransactionQuery from "../queries/insert_transaction.sql";
 import selectMonthSummaryQuery from "../queries/select_month_summary.sql";
-import { convertToUsd, roundHalfAwayFromZero } from "../src/config/intake.ts";
+import { convertToUsd, formatStoredAmount, roundHalfAwayFromZero } from "../src/config/intake.ts";
 import { createTestDatabase } from "./helpers/db.ts";
 
 const TEST_TOKEN = "fx-test-token";
@@ -87,6 +87,19 @@ describe("FX conversion and half-away-from-zero rounding", () => {
     assert.strictEqual(convertToUsd(350, "TWD", 0), null);
     assert.strictEqual(convertToUsd(350, "TWD", -0.03), null);
     assert.strictEqual(convertToUsd(Number.POSITIVE_INFINITY, "TWD", 0.03), null);
+  });
+
+  it("formats activity amounts in the stored currency", () => {
+    assert.strictEqual(formatStoredAmount(12.5, "USD", false), "$12.50");
+    assert.strictEqual(formatStoredAmount(12.5, "USD", true), "+$12.50");
+    assert.strictEqual(formatStoredAmount(-4, "USD", false), "-$4.00");
+    assert.strictEqual(formatStoredAmount(12.5, "CAD", false), "CAD $12.50");
+    assert.strictEqual(formatStoredAmount(80, "HKD", true), "HKD +$80.00");
+    assert.strictEqual(formatStoredAmount(50_000, "VND", false), "VND 50000");
+    assert.strictEqual(formatStoredAmount(-355, "TWD", false), "TWD -355");
+    assert.strictEqual(formatStoredAmount(355, "TWD", true), "TWD +355");
+    assert.strictEqual(formatStoredAmount(12.5, "eur", false), "EUR 12.50");
+    assert.strictEqual(formatStoredAmount(12.5, "  ", false), "$12.50");
   });
 });
 

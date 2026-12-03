@@ -264,6 +264,12 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
       );
       return false;
     }
+    const converted = gross_amount * fx_rate;
+    const roundedScale = Math.abs(converted) * 100 * (1 + 1e-12);
+    if (!Number.isFinite(converted) || !Number.isFinite(roundedScale)) {
+      logger.warn("Validation failed: fx_rate overflows the converted USD amount");
+      return false;
+    }
   }
 
   if (gross_amount < 0 && typeof reimbursement === "number" && reimbursement !== 0) {
