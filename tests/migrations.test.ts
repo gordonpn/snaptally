@@ -685,3 +685,64 @@ describe("Monthly budget targets migration (0006)", () => {
     );
   });
 });
+
+describe("FX Rate Column Migration (0008_add_fx_rate_to_transactions.sql)", () => {
+  it("adds nullable fx_rate column, preserves existing rows, and enforces positive/currency invariants", (t) => {
+    const db = createTestDatabase();
+    t.after(() => db.close());
+
+    db.prepare(`
+      INSERT INTO transactions (
+        id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency
+      ) VALUES ('tx-usd-null-fx', '2026-12-01', 'Visa', 'Guilt-Free', 'Dining', 'Cafe', 15.0, 0.0, 'USD')
+    `).run();
+
+    const usdRow = db
+      .prepare("SELECT currency, fx_rate FROM transactions WHERE id = ?")
+      .get("tx-usd-null-fx") as { currency: string; fx_rate: number | null };
+    assert.strictEqual(usdRow.currency, "USD");
+    assert.strictEqual(usdRow.fx_rate, null);
+
+    db.prepare(`
+      INSERT INTO transactions (
+        id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+      ) VALUES
+        ('tx-twd-rated', '2026-12-13', 'Cash', 'Guilt-Free', 'Dining', 'Din Tai Fung', 850, 0.0, 'TWD', 0.0315),
+        ('tx-vnd-unrated', '2026-12-14', 'Cash', 'Guilt-Free', 'Coffee & Snacks', 'Highlands', 65000, 0.0, 'VND', NULL)
+    `).run();
+
+    const twdRow = db
+      .prepare("SELECT currency, fx_rate FROM transactions WHERE id = ?")
+      .get("tx-twd-rated") as { currency: string; fx_rate: number | null };
+    assert.strictEqual(twdRow.fx_rate, 0.0315);
+
+    const vndRow = db
+      .prepare("SELECT currency, fx_rate FROM transactions WHERE id = ?")
+      .get("tx-vnd-unrated") as { currency: string; fx_rate: number | null };
+    assert.strictEqual(vndRow.fx_rate, null);
+
+    for (const badRate of [0, -0.03, "invalid", Number.POSITIVE_INFINITY]) {
+      assert.throws(() => {
+        db.prepare(`
+          INSERT INTO transactions (
+            id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+          ) VALUES ('tx-bad-rate', '2026-12-14', 'Cash', 'Guilt-Free', 'Dining', 'Shop', 100, 0.0, 'TWD', ?)
+        `).run(badRate);
+      }, /CHECK constraint failed/);
+    }
+
+    for (const nonFxCurrency of ["USD", "CAD"]) {
+      assert.throws(() => {
+        db.prepare(`
+          INSERT INTO transactions (
+            id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+          ) VALUES (?, '2026-12-14', 'Card', 'Guilt-Free', 'Dining', 'Shop', 10, 0.0, ?, 0.72)
+        `).run(`tx-bad-${nonFxCurrency}`, nonFxCurrency);
+      }, /USD and CAD transactions cannot have an fx_rate/);
+    }
+
+    assert.throws(() => {
+      db.prepare("UPDATE transactions SET fx_rate = 1.0 WHERE id = 'tx-usd-null-fx'").run();
+    }, /USD and CAD transactions cannot have an fx_rate/);
+  });
+});

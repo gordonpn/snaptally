@@ -3,6 +3,7 @@ import {
   type AnalysisBucket,
   toAnalysisCategory,
 } from "../../src/config/budget-profile.ts";
+import { roundHalfAwayFromZero } from "../../src/config/intake.ts";
 
 export interface AggregatedCategoryRow {
   parent_bucket: string;
@@ -90,11 +91,9 @@ const ANALYSIS_BUCKET_ORDER: readonly AnalysisBucket[] = [
 
 const YEAR_MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
 
-/** Rounds a currency or percentage value to two decimal places symmetrically without -0. */
+/** Rounds a currency or percentage value to two decimal places half away from zero without -0. */
 export function roundCents(value: number): number {
-  const sign = value < 0 ? -1 : 1;
-  const rounded = (sign * Math.round((Math.abs(value) + Number.EPSILON) * 100)) / 100;
-  return Object.is(rounded, -0) ? 0 : rounded;
+  return roundHalfAwayFromZero(value, 2);
 }
 
 /** Validates an optional YYYY-MM month query param, defaulting to the current UTC month. */

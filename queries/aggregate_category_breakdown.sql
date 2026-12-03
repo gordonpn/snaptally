@@ -1,14 +1,29 @@
--- Aggregates USD subcategory net spend and counts for a calendar month (YYYY-MM).
+-- Aggregates USD and converted foreign-cash subcategory net spend and counts for a calendar month (YYYY-MM).
 -- Includes Savings -> Investments rows when querying the Investments analysis bucket.
 SELECT
     parent_bucket,
     subcategory,
-    COALESCE(SUM(net_spend), 0.0) AS net_spend,
+    ROUND(
+        COALESCE(
+            SUM(
+                CASE
+                    WHEN currency = 'USD' THEN net_spend
+                    WHEN currency IN ('TWD', 'HKD', 'VND') AND fx_rate IS NOT NULL
+                        THEN ROUND((net_spend * fx_rate) * (1.0 + 1e-12), 2)
+                END
+            ),
+            0.0
+        ),
+        2
+    ) + 0.0 AS net_spend,
     COUNT(*) AS transaction_count
 FROM transactions
 WHERE date >= ?1 || '-01'
   AND date <= ?1 || '-31'
-  AND currency = 'USD'
+  AND (
+    currency = 'USD'
+    OR (currency IN ('TWD', 'HKD', 'VND') AND fx_rate IS NOT NULL)
+  )
   AND (
     ?2 IS NULL
     OR parent_bucket = ?2
