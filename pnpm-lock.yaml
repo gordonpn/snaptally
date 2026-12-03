@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  miniflare>ws: '>=8.23.0'
+  miniflare>ws: '>=8.23.0 <9'
 
 importers:
 
