@@ -1,5 +1,12 @@
 # Implementation Decisions Log
 
+## 2026-12-02: Select the review provider without sharing provider secrets
+
+- Decision: Share only a gateway-selection boolean at job scope and pass provider credentials to validation and the selected reviewer. An absent or empty gateway token selects direct DeepSeek; a configured gateway failure remains visible.
+- Rationale: Review actions do not need the unused provider credential. LiteLLM requires the provider prefix on the gateway model while the raw API action sends the unprefixed model.
+- Rejected alternatives: Sharing both secrets across every step, introducing a separate enable switch, or bypassing the gateway after an HTTP failure.
+- Source: [Review gateway routing](https://github.com/gordonpn/snaptally/pull/277).
+
 ## 2026-11-24: Enforce declared toolchain parity without changing tool provenance
 
 - Decision: Keep CI Node/pnpm on documented major tracks, align Biome exactly across mise/package/lock/schema, and check the pinned reviewdog action against inspected bundled-version metadata while preserving the separate official local actionlint binary.

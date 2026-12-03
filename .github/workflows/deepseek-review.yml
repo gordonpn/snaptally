@@ -54,19 +54,23 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      USE_REVIEW_GATEWAY: ${{ secrets.REVIEW_GATEWAY_TOKEN != '' }}
     steps:
       - name: Validate required reviewer configuration
-        run: ': "${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY is required}" "${GITHUB_TOKEN:?GITHUB_TOKEN is required}" "${DEEPSEEK_API_BASE:?DEEPSEEK_API_BASE is required}"; case "$DEEPSEEK_API_BASE" in https://?*) ;; *) exit 1 ;; esac'
+        run: ': "${GITHUB_TOKEN:?GITHUB_TOKEN is required}"; if [ -z "${REVIEW_GATEWAY_TOKEN:-}" ]; then : "${DEEPSEEK_API_KEY:?REVIEW_GATEWAY_TOKEN or DEEPSEEK_API_KEY is required}" "${DEEPSEEK_API_BASE:?DEEPSEEK_API_BASE is required}"; case "$DEEPSEEK_API_BASE" in https://?*) ;; *) exit 1 ;; esac; fi'
         env:
+          REVIEW_GATEWAY_TOKEN: ${{ secrets.REVIEW_GATEWAY_TOKEN }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEEPSEEK_API_BASE: ${{ vars.DEEPSEEK_API_BASE }}
       - name: DeepSeek Code Review
         uses: hustcer/deepseek-review@15a228bf15e01ef1f4d195eab4febbd7809dd2ed # v1
         with:
-          chat-token: ${{ secrets.DEEPSEEK_API_KEY }}
+          chat-token: ${{ env.USE_REVIEW_GATEWAY == 'true' && secrets.REVIEW_GATEWAY_TOKEN || secrets.DEEPSEEK_API_KEY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          base-url: ${{ vars.DEEPSEEK_API_BASE }}
+          base-url: ${{ env.USE_REVIEW_GATEWAY == 'true' && 'https://shunt-shim.gordon-pn.com/v1' || vars.DEEPSEEK_API_BASE }}
+          model: ${{ env.USE_REVIEW_GATEWAY == 'true' && 'fast' || 'deepseek-v4-flash' }}
           watch-mention: '/review'
           sys-prompt: |
             # Role
