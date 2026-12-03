@@ -480,12 +480,20 @@ describe("API rate limiting and audit context", () => {
     try {
       assert.equal((await onRequest(context(request()))).status, 200);
       assert.equal((await onRequest(context(request("Basic bad")))).status, 401);
-      for (const path of ["/api/analysis/monthly", "/api/analysis/categories"]) {
+      for (const path of [
+        "/api/analysis/monthly",
+        "/api/analysis/categories",
+        "/api/transactions/tx-1",
+        "/api/transactions/tx-1/",
+        `/api/transactions/${"a".repeat(129)}`,
+      ]) {
+        const method = path.startsWith("/api/transactions/") ? "DELETE" : "GET";
         assert.equal(
           (
             await onRequest(
               context(
                 new Request(`https://example.com${path}`, {
+                  method,
                   headers: { Authorization: `Bearer ${token}`, "CF-Connecting-IP": "192.0.2.1" },
                 }),
               ),
@@ -498,6 +506,7 @@ describe("API rate limiting and audit context", () => {
             await onRequest(
               context(
                 new Request(`https://example.com${path}`, {
+                  method,
                   headers: { Authorization: "Basic bad", "CF-Connecting-IP": "192.0.2.1" },
                 }),
               ),
@@ -510,7 +519,41 @@ describe("API rate limiting and audit context", () => {
         (await onRequest(context(new Request("https://example.com/api/unknown")))).status,
         200,
       );
-      assert.equal(nextCalled, 4);
+      assert.equal(nextCalled, 7);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("enforces rate limits on DELETE /api/transactions/:id through Pages middleware", async () => {
+    const { db, sqlite } = database();
+    const context = (req: Request) =>
+      ({
+        request: req,
+        env: { DB: db, API_BEARER_TOKEN: token },
+        next: async () => new Response("ok"),
+      }) as unknown as Parameters<typeof onRequest>[0];
+    try {
+      for (let i = 0; i < AUTH_FAILURES_PER_MINUTE; i++) {
+        const res = await onRequest(
+          context(
+            new Request("https://example.com/api/transactions/tx-rate", {
+              method: "DELETE",
+              headers: { Authorization: "Bearer wrong", "CF-Connecting-IP": "192.0.2.99" },
+            }),
+          ),
+        );
+        assert.equal(res.status, 401);
+      }
+      const limited = await onRequest(
+        context(
+          new Request("https://example.com/api/transactions/tx-rate", {
+            method: "DELETE",
+            headers: { Authorization: "Bearer wrong", "CF-Connecting-IP": "192.0.2.99" },
+          }),
+        ),
+      );
+      assert.equal(limited.status, 429);
     } finally {
       sqlite.close();
     }

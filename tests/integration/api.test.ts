@@ -504,4 +504,69 @@ test("HTTP API through Pages Functions and migrated local D1", async (t) => {
     assert.ok(summary.total_count > 0);
     assert.ok(summary.net_spend > 0);
   });
+
+  await t.test(
+    "DELETE /api/transactions/:id removes targeted row and enforces auth/bounds",
+    async () => {
+      const keepId = await insert({
+        date: "2026-05-10",
+        merchant: "Keep Integration Cafe",
+        gross_amount: 30,
+        reimbursement: 0,
+        currency: "USD",
+      });
+      const deleteId = await insert({
+        date: "2026-05-11",
+        merchant: "Delete Integration Cafe",
+        gross_amount: 18.5,
+        reimbursement: 0,
+        currency: "USD",
+      });
+
+      const beforeMonth = await listing("?month=2026-05&search=Integration%20Cafe");
+      assert.deepEqual(beforeMonth.month_summary, {
+        month: "2026-05",
+        net_spend: 48.5,
+        total_count: 2,
+      });
+
+      const unauthRes = await request(`/api/transactions/${deleteId}`, {
+        method: "DELETE",
+        headers: { Authorization: "Bearer wrong-token" },
+      });
+      assert.equal(unauthRes.status, 401);
+
+      const overlongRes = await request(`/api/transactions/${"a".repeat(129)}`, {
+        method: "DELETE",
+      });
+      assert.equal(overlongRes.status, 400);
+
+      const blankRes = await request("/api/transactions/%20%20", {
+        method: "DELETE",
+      });
+      assert.equal(blankRes.status, 400);
+
+      const deleteRes = await request(`/api/transactions/${deleteId}`, {
+        method: "DELETE",
+      });
+      assert.equal(deleteRes.status, 200);
+      assert.deepEqual(await deleteRes.json(), { ok: true, id: deleteId });
+
+      const missingRes = await request(`/api/transactions/${deleteId}`, {
+        method: "DELETE",
+      });
+      assert.equal(missingRes.status, 404);
+
+      const afterMonth = await listing("?month=2026-05&search=Integration%20Cafe");
+      assert.deepEqual(
+        afterMonth.transactions.map((row) => row.id),
+        [keepId],
+      );
+      assert.deepEqual(afterMonth.month_summary, {
+        month: "2026-05",
+        net_spend: 30,
+        total_count: 1,
+      });
+    },
+  );
 });
