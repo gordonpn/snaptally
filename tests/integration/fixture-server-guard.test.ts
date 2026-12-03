@@ -352,13 +352,16 @@ async function runSyntheticRole(role: string): Promise<void> {
     const stateFile = requiredEnv("SNAPTALLY_STATE_FILE");
     const pidFile = requiredEnv("SNAPTALLY_PID_FILE");
     writeFileSync(pidFile, String(process.pid));
+    // The descendant stays in this process group. It must not inherit the leader PID file.
+    const descendantEnv: NodeJS.ProcessEnv = {
+      ...env,
+      SNAPTALLY_CLEANUP_ROLE: "tick-writer",
+      SNAPTALLY_STATE_FILE: stateFile,
+    };
+    delete descendantEnv.SNAPTALLY_PID_FILE;
     const descendant = spawn(process.execPath, [selfPath], {
       cwd: dirname(stateFile),
-      env: {
-        ...env,
-        SNAPTALLY_CLEANUP_ROLE: "tick-writer",
-        SNAPTALLY_STATE_FILE: stateFile,
-      },
+      env: descendantEnv,
       stdio: "ignore",
     });
     await once(descendant, "exit");
