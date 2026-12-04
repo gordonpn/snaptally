@@ -1,9 +1,9 @@
 import { formatStoredAmount } from "../config/intake.ts";
 import {
+  formatCalendarDate,
   formatDateHeading,
   formatMonthName,
   formatTransactionTime,
-  getTodayDate,
 } from "../utils/date.ts";
 import { TOKEN_STORAGE_KEY } from "./intake-form.ts";
 
@@ -116,6 +116,12 @@ export function activityView() {
     monthSummary: null as ActivityMonthSummary | null,
     searchDebounceTimer: null as ReturnType<typeof setTimeout> | null,
     requestSequence: 0,
+    // Tests pin a zone. Production leaves this unset and uses the device calendar.
+    calendarTimeZone: undefined as string | undefined,
+
+    now(): Date {
+      return new Date();
+    },
 
     get hasToken(): boolean {
       return Boolean(this.token && this.token.trim().length > 0);
@@ -329,6 +335,7 @@ export function activityView() {
     },
 
     async fetchTransactions(reset: boolean, preserveOnError = false): Promise<void> {
+      const calendarDate = formatCalendarDate(this.now(), this.calendarTimeZone);
       const requestId = ++this.requestSequence;
       if (reset) {
         this.offset = 0;
@@ -344,7 +351,7 @@ export function activityView() {
       const params = new URLSearchParams();
       params.set("limit", String(this.limit));
       params.set("offset", String(this.offset));
-      params.set("month", getTodayDate().slice(0, 7));
+      params.set("month", calendarDate.slice(0, 7));
 
       const trimmedSearch = this.searchQuery.trim();
       if (trimmedSearch.length > 0) {

@@ -111,6 +111,42 @@ describe("activityView", () => {
     }
   });
 
+  it("requests the local month when UTC is still the previous month", async () => {
+    const originalFetch = globalThis.fetch;
+    const instant = new Date("2026-02-28T17:30:00Z");
+    let fetchedUrl = "";
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      fetchedUrl = String(url);
+      return Response.json({
+        transactions: [],
+        total_count: 0,
+        has_more: false,
+        next_offset: null,
+        month_summary: null,
+      });
+    }) as typeof fetch;
+
+    try {
+      for (const zone of ["Asia/Taipei", "Asia/Hong_Kong", "Asia/Ho_Chi_Minh"]) {
+        const view = activityView();
+        view.token = "zone-token";
+        view.calendarTimeZone = zone;
+        view.now = () => instant;
+        await view.fetchTransactions(true);
+        assert.match(fetchedUrl, /month=2026-03/);
+      }
+
+      const utcView = activityView();
+      utcView.token = "zone-token";
+      utcView.calendarTimeZone = "UTC";
+      utcView.now = () => instant;
+      await utcView.fetchTransactions(true);
+      assert.match(fetchedUrl, /month=2026-02/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("restores the matching first page and summary after a network failure", async () => {
     const originalFetch = globalThis.fetch;
     const summary = { month: "2026-11", net_spend: 25.5, total_count: 7 };

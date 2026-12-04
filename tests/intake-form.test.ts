@@ -1575,6 +1575,123 @@ describe("intakeForm Secondary Date Selection & Reset (Scenario 6)", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("refreshes an untouched date after local midnight on visibility and submit", async () => {
+    let now = new Date(2026, 2, 1, 23, 30, 0);
+    const form = intakeForm();
+    form.now = () => now;
+    form.resetDateToToday();
+    assert.strictEqual(form.date, "2026-03-01");
+    assert.strictEqual(form.dateEdited, false);
+
+    const listeners: Record<string, () => void> = {};
+    const page = {
+      visibilityState: "hidden",
+      documentElement: {
+        setAttribute(): void {},
+        removeAttribute(): void {},
+      },
+      addEventListener(type: string, listener: () => void): void {
+        listeners[`document:${type}`] = listener;
+      },
+    };
+    const win = {
+      addEventListener(type: string, listener: () => void): void {
+        listeners[`window:${type}`] = listener;
+      },
+    };
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      writable: true,
+      value: page,
+    });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: win,
+    });
+    form.init();
+    assert.strictEqual(typeof listeners["document:visibilitychange"], "function");
+
+    now = new Date(2026, 2, 2, 0, 5, 0);
+    listeners["document:visibilitychange"]?.();
+    assert.strictEqual(form.date, "2026-03-01");
+
+    page.visibilityState = "visible";
+    listeners["document:visibilitychange"]?.();
+    assert.strictEqual(form.date, "2026-03-02");
+    assert.strictEqual(form.isToday, true);
+
+    let posted = "";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, options?: RequestInit) => {
+      posted = JSON.parse(String(options?.body)).date as string;
+      return new Response(JSON.stringify({ ok: true, id: "tx-midnight" }), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      now = new Date(2026, 2, 3, 0, 5, 0);
+      form.amountCents = 100;
+      form.card = "Cash";
+      form.merchant = "Cafe";
+      assert.strictEqual(await submitAndSync(form), true);
+      assert.strictEqual(posted, "2026-03-03");
+      assert.strictEqual(form.dateEdited, false);
+      assert.strictEqual(form.date, "2026-03-03");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps a selected date across midnight, reload, and sync", async () => {
+    const selected = "2026-02-28";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("Offline");
+    };
+
+    try {
+      const form = intakeForm();
+      form.now = () => new Date(2026, 1, 28, 23, 50, 0);
+      form.resetDateToToday();
+      form.setDate(getTodayDate(form.now()));
+      form.now = () => new Date("2026-02-28T17:30:00Z");
+      form.refreshUneditedDate();
+      assert.strictEqual(form.date, "2026-02-28");
+
+      form.setDate(selected);
+      form.amountCents = 250;
+      form.card = "Cash";
+      form.merchant = "7-Eleven";
+      assert.strictEqual(await form.submitTransaction(), true);
+      await form.syncTask;
+
+      const queued = await getOutbox();
+      assert.strictEqual(queued.length, 1);
+      assert.strictEqual(queued[0]?.date, selected);
+
+      let posted = "";
+      globalThis.fetch = (async (_url: unknown, options?: RequestInit) => {
+        posted = JSON.parse(String(options?.body)).date as string;
+        return new Response(JSON.stringify({ ok: true, id: "tx-kept" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch;
+
+      const reloaded = intakeForm();
+      reloaded.now = () => new Date("2026-02-28T17:30:00Z");
+      reloaded.refreshUneditedDate();
+      await reloaded.syncPendingOutbox(true);
+      assert.strictEqual(posted, selected);
+      assert.strictEqual((await getOutbox()).length, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe("intakeForm Submission Validation and Error Handling", () => {
