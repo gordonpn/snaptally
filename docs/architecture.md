@@ -4,7 +4,7 @@ This document details the architectural choices, data flow, storage strategies, 
 
 ## System Overview
 
-SnapTally provides a unified personal finance platform focused on rapid point-of-sale intake and planned Conscious Spending Plan budget analysis. The system combines an ultra-fast, fixed-viewport intake PWA with serverless edge analytics backed by Cloudflare D1.
+SnapTally provides rapid point-of-sale intake and monthly Conscious Spending Plan budget analysis. The system combines an ultra-fast, fixed-viewport intake PWA with serverless edge analytics backed by Cloudflare D1.
 
 ```mermaid
 flowchart TD
@@ -20,7 +20,7 @@ flowchart TD
         Middleware["API Middleware (_middleware.ts / rate-limit.ts / auth.ts)"]
         TxHandler["Transactions Handler (transactions.ts)"]
         MerchantHandler["Merchants Handler (merchants.ts)"]
-        AnalyticsEngine["Analytics & Export Handlers (Planned)"]
+        AnalyticsEngine["Monthly / Category Analysis Handlers"]
     end
 
     subgraph EdgeStorage["Durable Storage"]
@@ -38,9 +38,9 @@ flowchart TD
     Middleware --> MerchantHandler
     TxHandler -->|"4. Parameterized SQL"| D1
     MerchantHandler -->|"5. Frequent merchants SQL"| D1
-    Dashboard -.->|"Planned: GET /api/analysis/*"| Middleware
-    Middleware -.->|"Planned"| AnalyticsEngine
-    AnalyticsEngine -.->|"Planned aggregation"| D1
+    Dashboard -.->|"Planned consumer of analysis API"| Middleware
+    Middleware --> AnalyticsEngine
+    AnalyticsEngine -->|"Monthly aggregates"| D1
     D1 -.->|"Planned: GET /api/export (CSV)"| CSVExport
 ```
 
@@ -49,7 +49,7 @@ flowchart TD
 1. **Sub-5-Second Point of Sale Logging**: Tapping native dropdowns triggers slow platform pickers. SnapTally uses single-tap pill buttons for cards and parent categories, updating subcategories dynamically in memory.
 2. **Offline-First Resilience**: Bad network reception at checkout counters or basements must not block entry. Submissions persist immediately to client storage and synchronize when the network is reachable.
 3. **Zero-Maintenance Infrastructure**: Serverless edge hosting and serverless relational storage remove OS patching, VPS maintenance, and container upkeep.
-4. **Intake Speed Protection with Dedicated Edge Analysis**: While SnapTally plans integrated monthly Conscious Spending Plan analysis and sinking fund tracking, the primary intake viewport remains strictly decoupled from analytical computation to guarantee a sub-5-second checkout entry experience.
+4. **Intake Speed Protection with Dedicated Edge Analysis**: Monthly analysis runs in separate API handlers. The primary intake viewport remains decoupled from analytical computation to protect the sub-5-second checkout entry experience.
 5. **Clear Financial Accounting**: Methodology explicitly separates monthly discretionary cash flow from sinking fund drawdowns (e.g. travel funds) and accounts for reimbursements on a net-spend basis. See [docs/budgeting.md](budgeting.md) for full taxonomy and accounting rules.
 
 ## Client Layer
@@ -105,9 +105,11 @@ Cloudflare Pages Functions provide the serverless backend using direct file-base
   - `GET /api/transactions` (`functions/api/transactions.ts`): Returns `{ transactions, total_count, has_more, next_offset, month_summary }` ordered by date and creation time descending (`queries/select_paginated_transactions.sql`, `queries/count_transactions.sql`, `queries/select_month_summary.sql`), supporting `limit` (default 20, max 100), `offset` (default 0), `search`, and `bucket` for the transaction feed. The `month` parameter (`YYYY-MM`, defaulting to the current UTC month when absent or invalid) selects only `month_summary`, which aggregates USD non-Income transactions independently of the feed filters.
   - `DELETE /api/transactions/:id` (`functions/api/transactions/[id].ts`): Authenticated single-transaction deletion endpoint validating the path `id` (non-empty trimmed string up to 128 characters) and executing parameterized deletion (`queries/delete_transaction.sql`), returning `200 { ok: true, id }` when deleted or `404` when absent.
   - `GET /api/merchants` (`functions/api/merchants.ts`): Returns `{ merchants: string[] }` ordered by occurrence count descending and recency (`queries/select_frequent_merchants.sql`), with configurable `limit` (default 50, max 200) for autocomplete and frequent merchant quick chips.
+  - [`GET /api/analysis/monthly`](../functions/api/analysis/monthly.ts): Four-bucket monthly net spend, budget targets, variance, utilization, and Guilt-Free pacing.
+  - [`GET /api/analysis/categories`](../functions/api/analysis/categories.ts): Subcategory net spend and targets for a single analysis bucket.
 - **Planned Endpoints (Not Yet Implemented)**:
   - `GET /api/export`: Planned authenticated CSV export endpoint for local backups (`#226`).
-  - `/api/analysis/*`: Planned edge aggregation and audit endpoints (`GET /api/analysis/monthly`, `GET /api/analysis/sinking-funds`, `POST /api/analysis/audit`).
+  - `GET /api/analysis/sinking-funds` and `POST /api/analysis/audit`: Future reserve tracking and deferred audits.
   - Future budget target and FX rate endpoints: Not yet exposed in `functions/api/`.
 
 ## Database Layer (Cloudflare D1)
@@ -146,15 +148,17 @@ Additional migrations in `migrations/` add `currency` to `transactions` (`0005_a
 
 Transactions track both `gross_amount` and `reimbursement`. `net_spend` is calculated automatically via SQLite stored generated column (`gross_amount - COALESCE(reimbursement, 0.0)`), allowing direct aggregation on net out-of-pocket costs without client-side calculation drift.
 
-## Analysis & Budgeting Engine Layer (Planned)
+## Analysis & Budgeting Engine Layer
 
-SnapTally specifies an edge-native analytics engine for planned in-app budget tracking alongside rapid intake. Horizon 2 prioritizes longitudinal aggregation and Home Overview; rewards optimization and LLM audits are deferred until after Horizon 2, as recorded in [product direction](product-direction.md). None of the endpoints below are implemented yet:
+Monthly analysis runs at the edge today. Longitudinal windows, ring-fence exclusions, deterministic anomaly flags, and Home Overview remain planned. Rewards optimization and LLM audits are deferred until after Horizon 2. See [product direction](product-direction.md).
 
-### Monthly Conscious Spending Plan Breakdown (Planned)
+### Shipped monthly and category analysis
 
-- **Planned Endpoint**: `GET /api/analysis/monthly?month=YYYY-MM`
-- **Functionality**: Aggregates net spend by parent bucket (`Fixed Costs`, `Investments`, `Savings`, `Guilt-Free`) for the requested calendar month.
-- **Pacing**: Calculates the remaining daily discretionary allowance for Guilt-Free spending by subtracting current month Guilt-Free net spend from the configured monthly ceiling, divided by the remaining days in the month.
+Both endpoints use the single-user shared bearer token and the common authentication and rate-limit middleware. The optional `month` parameter selects transactions by purchase date in `YYYY-MM` format. Omitting it uses the current UTC month. An invalid value returns HTTP 400.
+
+- **Monthly breakdown**: Returns totals for `Fixed Costs`, `Investments`, `Savings`, and `Guilt-Free`. It reports Income and unrecognized categories separately from those totals. Guilt-Free pacing divides the monthly target minus net spend by remaining UTC days, including today. It returns a null daily rate for past months.
+- **Category breakdown**: Requires a `bucket` matching one of the four analysis buckets. An invalid or missing bucket returns HTTP 400. The response contains recognized subcategories and targets for that bucket. It reports unrecognized categories in the selected bucket separately.
+- **Currency and taxonomy**: Responses report USD net spend. The initial shipped queries aggregate USD transactions only and exclude CAD. The analysis taxonomy maps stored `Savings / Investments` records to the `Investments` analysis bucket without rewriting stored categories.
 
 ### Sinking Funds & Reserve Ledger (Planned)
 
@@ -164,7 +168,7 @@ SnapTally specifies an edge-native analytics engine for planned in-app budget tr
 
 ### Edge SQL Aggregation Strategy
 
-Planned analytics queries will run directly against D1 using indexed aggregation queries (`SUM(net_spend) ... GROUP BY parent_bucket, subcategory`) against the expanded `transactions` schema and `monthly_budgets` table, avoiding the overhead of transferring raw transaction logs to the client for processing.
+The handlers group net spend and row counts by stored category in D1 using [monthly aggregation](../queries/aggregate_monthly_buckets.sql) and [category aggregation](../queries/aggregate_category_breakdown.sql). They combine the grouped results with targets from `monthly_budgets` without transferring raw transaction logs to the client.
 
 ### Modular Analytics and Intelligence Pipeline (Deferred Until After Horizon 2)
 
@@ -200,6 +204,6 @@ Cloudflare free tier allotments provide substantial headroom for personal budget
 
 ## Implementation Status and Roadmap
 
-1. **Shipped Foundation**: Intake PWA (`/`), Activity Log (`/activity`), IndexedDB outbox and dead-letter queue, USD/CAD currency entry, direct Cloudflare Pages Functions (`POST /api/transactions`, `GET /api/transactions`, `DELETE /api/transactions/:id`, `GET /api/merchants`), D1 schema migrations (`0000` through `0007`), D1 rate limiting, and historical backfill tooling.
-2. **Planned (Horizon 1 and Horizon 2)**: Non-card `Checking`/`e-Transfer` rails and ring-fenced `Property / CAD` (`#63`), offline-safe foreign cash and FX intake (`#215`, `#216`), trip tagging and store guardrail (`#224`, `#225`), longitudinal `/api/analysis/*` aggregation and Home Overview (`#42`, `#44`), and authenticated CSV export `GET /api/export` (`#226`). See [docs/product-direction.md](product-direction.md) for sequencing.
+1. **Shipped Foundation**: Intake PWA (`/`), Activity Log (`/activity`), IndexedDB outbox and dead-letter queue, USD/CAD currency entry, direct Cloudflare Pages Functions (`POST /api/transactions`, `GET /api/transactions`, `DELETE /api/transactions/:id`, `GET /api/merchants`), monthly and category analysis, D1 schema migrations (`0000` through `0007`), D1 rate limiting, and historical backfill tooling.
+2. **Planned (Horizon 1 and Horizon 2)**: Non-card `Checking`/`e-Transfer` rails and ring-fenced `Property / CAD` (`#63`), offline-safe foreign cash and FX intake (`#215`, `#216`), trip tagging and store guardrail (`#224`, `#225`), longitudinal analysis and Home Overview (`#44`), and authenticated CSV export `GET /api/export` (`#226`). See [docs/product-direction.md](product-direction.md) for sequencing.
 3. **Retired (Not Planned)**: Multi-tenancy (`#21`, `#22`, `#23`) and ongoing Google Sheets sync automation are retired in favor of a single-user personal workflow.
