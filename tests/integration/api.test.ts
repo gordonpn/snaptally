@@ -6,6 +6,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import type {
+  CategoryBreakdownResponse,
+  MonthlyAnalysisResponse,
+} from "../../functions/api/analysis-helpers.ts";
 import type { PaginatedTransactionsResponse } from "../../functions/api/transactions.ts";
 import { stop } from "./process.ts";
 
@@ -15,6 +19,9 @@ if (process.platform === "win32") {
 
 const baseURL = "http://127.0.0.1:8798";
 const token = randomUUID();
+const analysisMonth = "2024-04";
+const analysisMonthly = `/api/analysis/monthly?month=${analysisMonth}`;
+const analysisCategories = `/api/analysis/categories?month=${analysisMonth}&bucket=Guilt-Free`;
 const wrangler = resolve("node_modules/.bin/wrangler");
 const env = {
   ...process.env,
@@ -93,6 +100,57 @@ async function insert(overrides: Record<string, unknown> = {}): Promise<string> 
   assert.equal(typeof body.id, "string");
   assert.ok(body.id.length > 0);
   return body.id;
+}
+
+async function rateLimitCounters(): Promise<ReadonlyMap<string, number>> {
+  const child = launch([
+    "d1",
+    "execute",
+    "budget-db",
+    "--local",
+    "--persist-to",
+    state,
+    "--file",
+    resolve("tests/integration/select-api-rate-limit-counters.sql"),
+    "--json",
+  ]);
+  let stdout = "";
+  child.stdout?.on("data", (chunk) => {
+    stdout += String(chunk);
+  });
+  try {
+    const code = await new Promise<number | null>((done, reject) => {
+      child.once("error", reject);
+      child.once("close", done);
+    });
+    assert.equal(code, 0, output);
+  } finally {
+    await stop(child);
+  }
+
+  const queryOutput: unknown = JSON.parse(stdout);
+  assert.ok(Array.isArray(queryOutput) && queryOutput.length === 1);
+  const [query]: unknown[] = queryOutput;
+  assert.ok(
+    query !== null &&
+      typeof query === "object" &&
+      "results" in query &&
+      Array.isArray(query.results),
+  );
+  const rows: readonly unknown[] = query.results;
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    assert.ok(
+      row !== null &&
+        typeof row === "object" &&
+        "key" in row &&
+        typeof row.key === "string" &&
+        "request_count" in row &&
+        typeof row.request_count === "number",
+    );
+    counts.set(row.key, row.request_count);
+  }
+  return counts;
 }
 
 before(
@@ -569,4 +627,85 @@ test("HTTP API through Pages Functions and migrated local D1", async (t) => {
       });
     },
   );
+
+  await t.test("analyzes persisted USD transactions for the requested month", async () => {
+    const date = `${analysisMonth}-01`;
+    await insert({ date, subcategory: "Dining" });
+    await insert({
+      date,
+      subcategory: "Shopping",
+      gross_amount: -3,
+      reimbursement: 0,
+    });
+    await insert({
+      date,
+      parent_bucket: "Fixed Costs",
+      subcategory: "Groceries",
+      gross_amount: 40,
+      reimbursement: 0,
+    });
+    await insert({ date, currency: "CAD", gross_amount: 100 });
+    await insert({ date: "2024-05-01", gross_amount: 100 });
+    await insert({
+      date,
+      parent_bucket: "Income",
+      subcategory: "Salary",
+      gross_amount: 300,
+      reimbursement: 0,
+    });
+
+    const monthlyResponse = await request(analysisMonthly);
+    assert.equal(monthlyResponse.status, 200);
+    const monthly: MonthlyAnalysisResponse = await monthlyResponse.json();
+    assert.equal(monthly.month, analysisMonth);
+    assert.equal(monthly.currency, "USD");
+    assert.equal(monthly.total_net_spend, 47);
+    assert.deepEqual(monthly.excluded_income, { net_spend: 300, transaction_count: 1 });
+    assert.deepEqual(monthly.unrecognized_categories, []);
+
+    const categoriesResponse = await request(analysisCategories);
+    assert.equal(categoriesResponse.status, 200);
+    const breakdown: CategoryBreakdownResponse = await categoriesResponse.json();
+    assert.equal(breakdown.month, analysisMonth);
+    assert.equal(breakdown.currency, "USD");
+    assert.equal(breakdown.bucket, "Guilt-Free");
+    assert.equal(breakdown.net_spend, 7);
+    assert.equal(breakdown.transaction_count, 2);
+    assert.deepEqual(
+      breakdown.categories.map(({ subcategory, net_spend, transaction_count }) => ({
+        subcategory,
+        net_spend,
+        transaction_count,
+      })),
+      [
+        { subcategory: "Dining", net_spend: 10, transaction_count: 1 },
+        { subcategory: "Shopping", net_spend: -3, transaction_count: 1 },
+      ],
+    );
+    assert.deepEqual(breakdown.unrecognized_categories, []);
+  });
+
+  await t.test("counts both analysis routes in the shared D1 limiter", async () => {
+    for (const path of [analysisMonthly, analysisCategories]) {
+      const before = await rateLimitCounters();
+
+      const response = await fetch(`${baseURL}${path}`, { signal: AbortSignal.timeout(10_000) });
+      const after = await rateLimitCounters();
+
+      assert.equal(response.status, 401, path);
+      assert.deepEqual(await response.json(), { error: "Unauthorized" });
+      const increments = [...after]
+        .map(([key, count]) => [key.split(":")[1], count - (before.get(key) ?? 0)] as const)
+        .filter(([, count]) => count > 0)
+        .sort(([left], [right]) => left.localeCompare(right));
+      assert.deepEqual(
+        increments,
+        [
+          ["auth", 1],
+          ["requests", 1],
+        ],
+        path,
+      );
+    }
+  });
 });
