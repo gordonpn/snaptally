@@ -107,6 +107,42 @@ test.describe("Activity Log transaction deletion", () => {
   test.describe("error retention and offline state", () => {
     test.use({ serviceWorkers: "block" });
 
+    test("lets the user close a confirmation while a DELETE is stalled", async ({ page }) => {
+      const merchant = "Stalled Delete Cafe";
+      await page.addInitScript((token) => {
+        localStorage.setItem("snaptally_api_token", token);
+      }, TEST_TOKEN);
+      await page.route("**/api/transactions**", async (route) => {
+        if (route.request().method() === "DELETE") return;
+        await route.fulfill({
+          json: {
+            transactions: [activityDeleteFixture(merchant)],
+            total_count: 1,
+          },
+        });
+      });
+      await page.goto("/activity");
+      const dialog = page.getByRole("dialog");
+      const deleteButton = page.getByRole("button", { name: `Delete ${merchant} transaction` });
+      const dismiss = [
+        () => dialog.getByRole("button", { name: "Cancel", exact: true }).click(),
+        () => dialog.getByRole("button", { name: "Close delete confirmation" }).click(),
+        () => page.keyboard.press("Escape"),
+      ];
+
+      for (const closeDialog of dismiss) {
+        await deleteButton.click();
+        await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+        await expect(dialog.getByRole("button", { name: "Deleting..." })).toBeDisabled();
+
+        await closeDialog();
+
+        await expect(dialog).toBeHidden();
+        await expect(deleteButton).toBeEnabled();
+        await expect(page.getByRole("alert")).toContainText("The outcome is unknown");
+      }
+    });
+
     test("retains row and summary on delete failure and disables delete when showing cached offline data", async ({
       page,
       context,
@@ -197,3 +233,20 @@ test.describe("Activity Log transaction deletion", () => {
     });
   });
 });
+
+function activityDeleteFixture(merchant: string) {
+  const today = new Date().toISOString().slice(0, 10);
+  return {
+    id: "e2e-stalled-delete",
+    date: today,
+    card: "Amex Gold",
+    parent_bucket: "Guilt-Free",
+    subcategory: "Dining",
+    merchant,
+    gross_amount: 42,
+    reimbursement: 0,
+    net_spend: 42,
+    currency: "USD",
+    created_at: `${today}T12:00:00.000Z`,
+  };
+}

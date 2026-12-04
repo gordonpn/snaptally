@@ -41,6 +41,7 @@ interface TransactionsApiResponse {
 }
 
 const DEFAULT_PAGE_LIMIT = 20;
+const DELETE_TIMEOUT_MS = 15_000;
 export const ACTIVITY_CACHE_KEY = "snaptally_activity_cache";
 
 async function cacheOwner(token: string): Promise<string> {
@@ -98,6 +99,11 @@ function formatSignedAmount(tx: ActivityTransaction): string {
  * Creates state and actions for the fullscreen activity log view.
  */
 export function activityView() {
+  let activeDelete: {
+    readonly controller: AbortController;
+    readonly timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+
   return {
     token: "",
     transactions: [] as ActivityTransaction[],
@@ -242,9 +248,14 @@ export function activityView() {
       this.pendingDeleteTx = tx;
     },
 
-    cancelDelete(): void {
-      if (this.deleting) {
-        return;
+    cancelDelete(message = "Delete request cancelled."): void {
+      if (activeDelete) {
+        const { controller, timer } = activeDelete;
+        activeDelete = null;
+        clearTimeout(timer);
+        controller.abort();
+        this.deleting = false;
+        this.deleteError = `${message} The outcome is unknown. Refresh Activity to check.`;
       }
       this.pendingDeleteTx = null;
     },
@@ -259,6 +270,12 @@ export function activityView() {
       }
 
       const target = this.pendingDeleteTx;
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => this.cancelDelete("Delete request timed out."),
+        DELETE_TIMEOUT_MS,
+      );
+      activeDelete = { controller, timer };
       this.deleting = true;
       this.deleteError = null;
 
@@ -271,8 +288,10 @@ export function activityView() {
         const response = await fetch(`/api/transactions/${encodeURIComponent(target.id)}`, {
           method: "DELETE",
           headers,
+          signal: controller.signal,
         });
 
+        if (controller.signal.aborted) return;
         if (!response.ok) {
           if (response.status === 401 || response.status === 403) {
             this.deleteError =
@@ -301,15 +320,21 @@ export function activityView() {
         } catch {
           /* Storage unavailable. */
         }
-
-        await this.loadInitial(true);
       } catch (err) {
+        if (controller.signal.aborted) return;
         this.deleteError =
           err instanceof Error ? err.message : "Network error deleting transaction";
         this.pendingDeleteTx = null;
+        return;
       } finally {
-        this.deleting = false;
+        clearTimeout(timer);
+        if (activeDelete?.controller === controller) {
+          activeDelete = null;
+          this.deleting = false;
+        }
       }
+
+      await this.loadInitial(true);
     },
 
     async fetchTransactions(reset: boolean, preserveOnError = false): Promise<void> {
