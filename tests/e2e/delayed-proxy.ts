@@ -14,16 +14,23 @@ export interface HeldTransactionPost {
   fail: (status?: number) => void;
 }
 
+export interface DroppedTransactionPost {
+  payload: unknown;
+  status: number;
+}
+
 export interface RecordedPost {
   url: string;
   payload: unknown;
   forwarded: boolean;
   status?: number;
+  responseDropped?: boolean;
 }
 
 export interface DelayedProxy {
   baseUrl: string;
   armPostHold: () => Promise<HeldTransactionPost>;
+  armPostDropAfterSuccess: () => Promise<DroppedTransactionPost>;
   getPostRequests: () => RecordedPost[];
   close: () => Promise<void>;
 }
@@ -117,14 +124,26 @@ function resolveSafeRequestTarget(
   };
 }
 
+interface DropOn201Handler {
+  onDropped: (status: number) => void;
+  onUnexpectedStatus: (status: number) => void;
+  onUpstreamError: (error: Error) => void;
+}
+
+interface ForwardOptions {
+  onStatus?: (status: number) => void;
+  dropOn201?: DropOn201Handler;
+}
+
 function forwardToUpstream(
   req: IncomingMessage,
   res: ServerResponse,
   upstream: UpstreamTarget,
   requestPath: string,
   body: Buffer,
-  onStatus?: (status: number) => void,
+  options: ForwardOptions = {},
 ): void {
+  let upstreamCompleted = false;
   const upstreamReq = httpRequest(
     {
       protocol: "http:",
@@ -136,17 +155,42 @@ function forwardToUpstream(
     },
     (upstreamRes) => {
       const status = upstreamRes.statusCode ?? 502;
-      onStatus?.(status);
+      options.onStatus?.(status);
       if (res.writableEnded || res.destroyed) {
         upstreamRes.resume();
         return;
       }
+      if (options.dropOn201 && status === 201) {
+        let finished = false;
+        upstreamRes.once("error", (error) => {
+          if (finished) return;
+          finished = true;
+          options.dropOn201?.onUpstreamError(error);
+          if (!res.destroyed) {
+            res.destroy();
+          }
+        });
+        upstreamRes.once("end", () => {
+          if (finished) return;
+          finished = true;
+          upstreamCompleted = true;
+          options.dropOn201?.onDropped(status);
+          // Destroy the client socket before writeHead so the browser observes a dropped response after upstream 201.
+          if (!res.destroyed) {
+            res.destroy();
+          }
+        });
+        upstreamRes.resume();
+        return;
+      }
+      options.dropOn201?.onUnexpectedStatus(status);
       res.writeHead(status, upstreamRes.headers);
       upstreamRes.pipe(res);
     },
   );
 
   upstreamReq.on("error", (error) => {
+    options.dropOn201?.onUpstreamError(error);
     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
       res.writeHead(502, { "content-type": "text/plain" });
       res.end(`Proxy upstream error: ${error.message}`);
@@ -156,8 +200,11 @@ function forwardToUpstream(
   });
 
   res.on("close", () => {
-    if (!res.writableEnded) {
+    if (!res.writableEnded && !upstreamCompleted) {
       upstreamReq.destroy();
+      options.dropOn201?.onUpstreamError(
+        new Error("Client closed connection before upstream response completed"),
+      );
     }
   });
 
@@ -189,8 +236,16 @@ export async function startDelayedProxy(targetBaseUrl: string): Promise<DelayedP
     port: upstreamPort,
     host: targetUrl.host,
   };
+  type ArmedPostAction =
+    | { mode: "hold"; resolve: (held: HeldTransactionPost) => void }
+    | {
+        mode: "drop-after-success";
+        resolve: (dropped: DroppedTransactionPost) => void;
+        reject: (error: Error) => void;
+      };
+
   const postRequests: RecordedPost[] = [];
-  const armedHoldResolvers: Array<(held: HeldTransactionPost) => void> = [];
+  const armedPostActions: ArmedPostAction[] = [];
   const pendingReleases = new Set<() => void>();
 
   const server: Server = createServer(async (req, res) => {
@@ -224,11 +279,41 @@ export async function startDelayedProxy(targetBaseUrl: string): Promise<DelayedP
     };
     postRequests.push(record);
 
-    const resolver = armedHoldResolvers.shift();
-    if (!resolver) {
+    const action = armedPostActions.shift();
+    if (!action) {
       record.forwarded = true;
-      forwardToUpstream(req, res, upstream, safeTarget.path, body, (status) => {
-        record.status = status;
+      forwardToUpstream(req, res, upstream, safeTarget.path, body, {
+        onStatus: (status) => {
+          record.status = status;
+        },
+      });
+      return;
+    }
+
+    if (action.mode === "drop-after-success") {
+      record.forwarded = true;
+      let settled = false;
+      const failAction = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        action.reject(error);
+      };
+      forwardToUpstream(req, res, upstream, safeTarget.path, body, {
+        onStatus: (status) => {
+          record.status = status;
+        },
+        dropOn201: {
+          onDropped: (status) => {
+            if (settled) return;
+            settled = true;
+            record.responseDropped = true;
+            action.resolve({ payload, status });
+          },
+          onUnexpectedStatus: (status) => {
+            failAction(new Error(`Expected upstream 201 before dropping response, got ${status}`));
+          },
+          onUpstreamError: failAction,
+        },
       });
       return;
     }
@@ -266,7 +351,7 @@ export async function startDelayedProxy(targetBaseUrl: string): Promise<DelayedP
       settleWaiter = resolve;
     });
 
-    resolver({ payload, isPending: () => !settled && !res.destroyed, release, fail });
+    action.resolve({ payload, isPending: () => !settled && !res.destroyed, release, fail });
     await waitForRelease;
 
     if (clientClosed || res.destroyed) {
@@ -281,8 +366,10 @@ export async function startDelayedProxy(targetBaseUrl: string): Promise<DelayedP
     }
 
     record.forwarded = true;
-    forwardToUpstream(req, res, upstream, safeTarget.path, body, (status) => {
-      record.status = status;
+    forwardToUpstream(req, res, upstream, safeTarget.path, body, {
+      onStatus: (status) => {
+        record.status = status;
+      },
     });
   });
 
@@ -300,7 +387,11 @@ export async function startDelayedProxy(targetBaseUrl: string): Promise<DelayedP
     baseUrl: `http://127.0.0.1:${address.port}`,
     armPostHold: () =>
       new Promise<HeldTransactionPost>((resolve) => {
-        armedHoldResolvers.push(resolve);
+        armedPostActions.push({ mode: "hold", resolve });
+      }),
+    armPostDropAfterSuccess: () =>
+      new Promise<DroppedTransactionPost>((resolve, reject) => {
+        armedPostActions.push({ mode: "drop-after-success", resolve, reject });
       }),
     getPostRequests: () => [...postRequests],
     close: async () => {
