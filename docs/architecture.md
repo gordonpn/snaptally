@@ -156,6 +156,8 @@ Monthly analysis runs at the edge today. Longitudinal windows, ring-fence exclus
 
 Both endpoints use the single-user shared bearer token and the common authentication and rate-limit middleware. The optional `month` parameter selects transactions by purchase date in `YYYY-MM` format. Omitting it uses the current UTC month. An invalid value returns HTTP 400.
 
+The shared limiter allows 120 requests and 20 authentication failures per client network per minute. Exceeding either limit returns HTTP 429 with `Retry-After` in seconds and `Cache-Control: no-store`.
+
 - **Monthly breakdown**: Returns totals for `Fixed Costs`, `Investments`, `Savings`, and `Guilt-Free`. It reports Income and unrecognized categories separately from those totals. Guilt-Free pacing divides the monthly target minus net spend by remaining UTC days, including today. It returns a null daily rate for past months.
 - **Category breakdown**: Requires a `bucket` matching one of the four analysis buckets. An invalid or missing bucket returns HTTP 400. The response contains recognized subcategories and targets for that bucket. It reports unrecognized categories in the selected bucket separately.
 - **Currency and taxonomy**: Responses report USD net spend. The initial shipped queries aggregate USD transactions only and exclude CAD. The analysis taxonomy maps stored `Savings / Investments` records to the `Investments` analysis bucket without rewriting stored categories.
@@ -205,5 +207,5 @@ Cloudflare free tier allotments provide substantial headroom for personal budget
 ## Implementation Status and Roadmap
 
 1. **Shipped Foundation**: Intake PWA (`/`), Activity Log (`/activity`), IndexedDB outbox and dead-letter queue, USD/CAD currency entry, direct Cloudflare Pages Functions (`POST /api/transactions`, `GET /api/transactions`, `DELETE /api/transactions/:id`, `GET /api/merchants`), monthly and category analysis, D1 schema migrations (`0000` through `0007`), D1 rate limiting, and historical backfill tooling.
-2. **Planned (Horizon 1 and Horizon 2)**: Non-card `Checking`/`e-Transfer` rails and ring-fenced `Property / CAD` (`#63`), offline-safe foreign cash and FX intake (`#215`, `#216`), trip tagging and store guardrail (`#224`, `#225`), longitudinal analysis and Home Overview (`#44`), and authenticated CSV export `GET /api/export` (`#226`). See [docs/product-direction.md](product-direction.md) for sequencing.
+2. **Planned (Horizon 1 and Horizon 2)**: Non-card `Checking`/`e-Transfer` rails and ring-fenced `Property / CAD` (`#63`), offline-safe foreign cash and FX intake (`#215`, `#216`), trip tagging and store guardrail (`#224`, `#225`), longitudinal analysis, Home Overview (`#44`), and authenticated CSV export `GET /api/export` (`#226`). See [product direction](product-direction.md) for sequencing and the analysis and Home Overview work items.
 3. **Retired (Not Planned)**: Multi-tenancy (`#21`, `#22`, `#23`) and ongoing Google Sheets sync automation are retired in favor of a single-user personal workflow.
