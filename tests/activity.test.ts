@@ -52,6 +52,10 @@ function createSampleTx(overrides: Partial<ActivityTransaction> = {}): ActivityT
   };
 }
 
+function deferredResponse() {
+  return Promise.withResolvers<Response>();
+}
+
 describe("activityView", () => {
   beforeEach(() => {
     mockStorage.clear();
@@ -620,11 +624,6 @@ describe("activityView", () => {
     assert.deepEqual(view.pendingDeleteTx, tx);
     assert.strictEqual(view.deleteError, null);
 
-    view.deleting = true;
-    view.cancelDelete();
-    assert.deepEqual(view.pendingDeleteTx, tx);
-
-    view.deleting = false;
     view.cancelDelete();
     assert.strictEqual(view.pendingDeleteTx, null);
 
@@ -634,6 +633,68 @@ describe("activityView", () => {
 
     await view.confirmDelete();
     assert.strictEqual(view.deleting, false);
+  });
+
+  it("aborts a cancelled delete and ignores its late response during a new confirmation", async (t) => {
+    const first = deferredResponse();
+    const second = deferredResponse();
+    const fetchMock = t.mock.method(globalThis, "fetch", () => first.promise);
+    fetchMock.mock.mockImplementationOnce(() => second.promise, 1);
+    const initial = createSampleTx();
+    const next = createSampleTx({ id: "tx-2" });
+    const view = activityView();
+    view.transactions = [initial, next];
+    view.totalCount = 2;
+    view.openDeleteConfirm(initial);
+    const cancelled = view.confirmDelete();
+
+    view.cancelDelete();
+
+    assert.equal(fetchMock.mock.calls[0].arguments[1]?.signal?.aborted, true);
+    assert.equal(view.pendingDeleteTx, null);
+    assert.equal(view.deleting, false);
+    assert.match(view.deleteError ?? "", /cancel.*outcome.*refresh/i);
+    assert.deepEqual(view.transactions, [initial, next]);
+    assert.equal(view.totalCount, 2);
+
+    view.openDeleteConfirm(next);
+    const current = view.confirmDelete();
+    first.resolve(Response.json({ ok: true, id: initial.id }));
+    await cancelled;
+
+    assert.deepEqual(view.pendingDeleteTx, next);
+    assert.equal(view.deleting, true);
+    assert.deepEqual(view.transactions, [initial, next]);
+    second.resolve(new Response(null, { status: 404 }));
+    await current;
+  });
+
+  it("unlocks Activity and aborts a stalled DELETE at the deadline", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const stalled = deferredResponse();
+    const fetchMock = t.mock.method(globalThis, "fetch", () => stalled.promise);
+    const tx = createSampleTx();
+    const view = activityView();
+    view.transactions = [tx];
+    view.totalCount = 1;
+    view.openDeleteConfirm(tx);
+    const deleting = view.confirmDelete();
+
+    t.mock.timers.tick(14_999);
+    assert.equal(view.deleting, true);
+    t.mock.timers.tick(1);
+
+    assert.equal(fetchMock.mock.calls[0].arguments[1]?.signal?.aborted, true);
+    assert.equal(view.pendingDeleteTx, null);
+    assert.equal(view.deleting, false);
+    assert.deepEqual(view.transactions, [tx]);
+    assert.equal(view.totalCount, 1);
+    assert.match(view.deleteError ?? "", /timed out.*outcome.*refresh/i);
+
+    stalled.reject(new DOMException("Request aborted", "AbortError"));
+    await deleting;
+    assert.match(view.deleteError ?? "", /timed out.*outcome.*refresh/i);
+    assert.equal(fetchMock.mock.callCount(), 1);
   });
 
   it("deletes transaction on 200, invalidates cache, and refreshes preserving active filters", async () => {

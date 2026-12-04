@@ -281,7 +281,6 @@ import Layout from "../layouts/Layout.astro";
       aria-describedby="delete-dialog-description"
       x-effect="pendingDeleteTx ? (!$el.open && $el.showModal()) : ($el.open && $el.close())"
       @cancel.prevent="cancelDelete()"
-      @close="cancelDelete()"
     >
       <template x-if="pendingDeleteTx">
         <div class="modal-box p-5 max-w-sm rounded-2xl neu-raised space-y-4">
@@ -289,9 +288,8 @@ import Layout from "../layouts/Layout.astro";
             <h3 id="delete-dialog-title" class="font-bold text-lg text-neu-text">Delete Transaction?</h3>
             <button
               type="button"
-              class="neu-raised-sm rounded-full min-h-[44px] min-w-[44px] flex items-center justify-center text-neu-text disabled:opacity-50"
+              class="neu-raised-sm rounded-full min-h-[44px] min-w-[44px] flex items-center justify-center text-neu-text"
               @click="cancelDelete()"
-              :disabled="deleting"
               aria-label="Close delete confirmation"
             >
               <IconX class="w-5 h-5" />
@@ -320,9 +318,8 @@ import Layout from "../layouts/Layout.astro";
           <div class="flex gap-2">
             <button
               type="button"
-              class="neu-raised-sm flex-1 rounded-xl min-h-[44px] text-sm font-semibold text-neu-text disabled:opacity-50"
+              class="neu-raised-sm flex-1 rounded-xl min-h-[44px] text-sm font-semibold text-neu-text"
               @click="cancelDelete()"
-              :disabled="deleting"
               autofocus
             >
               Cancel
