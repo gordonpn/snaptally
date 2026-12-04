@@ -568,39 +568,41 @@ describe("activityView", () => {
     assert.strictEqual(view.formatTime(undefined), "");
   });
 
-  it("formats row and dialog amounts with explicit currency", () => {
+  it("formats row and dialog amounts in the stored currency", () => {
     const view = activityView();
     assert.strictEqual(
-      view.formatAmount(createSampleTx({ net_spend: 12.5, currency: "USD" })),
+      view.formatActivityAmount(createSampleTx({ net_spend: 12.5, currency: "USD" })),
       "$12.50",
     );
     assert.strictEqual(
-      view.formatAmount(createSampleTx({ net_spend: 12.5, currency: "CAD" })),
+      view.formatActivityAmount(createSampleTx({ net_spend: 12.5, currency: "CAD" })),
       "CAD $12.50",
     );
     assert.strictEqual(
-      view.formatAmount(createSampleTx({ net_spend: -12.5, currency: "CAD" })),
+      view.formatActivityAmount(createSampleTx({ net_spend: -12.5, currency: "CAD" })),
       "CAD -$12.50",
     );
     assert.strictEqual(
-      view.formatAmount(
+      view.formatActivityAmount(
         createSampleTx({ net_spend: 500, parent_bucket: "Income", currency: "USD" }),
       ),
       "+$500.00",
     );
     assert.strictEqual(
-      view.formatDialogAmount(createSampleTx({ net_spend: 12.5, currency: "USD" })),
-      "USD $12.50",
+      view.formatActivityAmount(createSampleTx({ net_spend: 80, currency: "HKD" })),
+      "HKD $80.00",
     );
     assert.strictEqual(
-      view.formatDialogAmount(createSampleTx({ net_spend: -12.5, currency: "CAD" })),
-      "CAD -$12.50",
+      view.formatActivityAmount(createSampleTx({ net_spend: 355, currency: "TWD" })),
+      "TWD 355",
     );
     assert.strictEqual(
-      view.formatDialogAmount(
-        createSampleTx({ net_spend: 500, parent_bucket: "Income", currency: "" }),
-      ),
-      "USD +$500.00",
+      view.formatActivityAmount(createSampleTx({ net_spend: -50000, currency: "VND" })),
+      "VND -50000",
+    );
+    assert.strictEqual(
+      view.formatActivityGross(createSampleTx({ gross_amount: 355, currency: "TWD" })),
+      "TWD 355",
     );
     assert.strictEqual(view.amountColorClass(createSampleTx({ net_spend: -5 })), "text-secondary");
     assert.strictEqual(

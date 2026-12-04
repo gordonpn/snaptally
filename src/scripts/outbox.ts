@@ -1,8 +1,14 @@
+import {
+  isFxConvertedCurrency,
+  isSupportedCurrency,
+  type TransactionCurrency,
+} from "../config/intake.ts";
+
+export type { TransactionCurrency };
+
 /**
  * Outbox item representing an un-synced transaction.
  */
-export type TransactionCurrency = "USD" | "CAD";
-
 export interface OutboxItem {
   id: string;
   date: string;
@@ -13,6 +19,7 @@ export interface OutboxItem {
   gross_amount: number;
   reimbursement: number;
   currency?: TransactionCurrency;
+  fx_rate?: number | null;
   created_at: string;
   retry_count?: number;
   server_retry_count?: number;
@@ -181,14 +188,55 @@ export function normalizeOutboxSubcategory(parentBucket: string, subcategory: st
   return subcategory;
 }
 
+/** Normalizes legacy or untyped currency codes on outbox items, defaulting missing currency to USD. */
+export function normalizeOutboxCurrency(currency?: string): TransactionCurrency {
+  if (typeof currency === "string") {
+    const upper = currency.trim().toUpperCase();
+    if (isSupportedCurrency(upper)) {
+      return upper;
+    }
+  }
+  return "USD";
+}
+
+/** Normalizes fx_rate on outbox items, stripping rates on USD/CAD and invalid non-positive values. */
+export function normalizeOutboxFxRate(
+  currency: TransactionCurrency,
+  fxRate?: number | null,
+): number | null {
+  if (!isFxConvertedCurrency(currency)) {
+    return null;
+  }
+  if (typeof fxRate === "number" && Number.isFinite(fxRate) && fxRate > 0) {
+    return fxRate;
+  }
+  return null;
+}
+
+function hydrateOutboxItem(item: OutboxItem): OutboxItem {
+  const normalizedSubcategory = normalizeOutboxSubcategory(item.parent_bucket, item.subcategory);
+  if (item.currency === undefined && item.fx_rate === undefined) {
+    return {
+      ...item,
+      subcategory: normalizedSubcategory,
+    };
+  }
+  const currency = normalizeOutboxCurrency(item.currency);
+  return {
+    ...item,
+    currency,
+    ...(item.fx_rate !== undefined
+      ? { fx_rate: normalizeOutboxFxRate(currency, item.fx_rate) }
+      : {}),
+    subcategory: normalizedSubcategory,
+  };
+}
+
 /**
  * Saves a transaction to the local IndexedDB outbox.
  */
 export async function saveOutboxItem(item: OutboxItem): Promise<boolean> {
-  const normalizedItem: OutboxItem = {
-    ...item,
-    subcategory: normalizeOutboxSubcategory(item.parent_bucket, item.subcategory),
-  };
+  const normalizedItem: OutboxItem = hydrateOutboxItem(item);
   try {
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
@@ -253,18 +301,12 @@ export async function getOutbox(): Promise<OutboxItem[]> {
       tx.oncomplete = () => db.close();
     });
     return items
-      .map((item) => ({
-        ...item,
-        subcategory: normalizeOutboxSubcategory(item.parent_bucket, item.subcategory),
-      }))
+      .map((item) => hydrateOutboxItem(item))
       .sort((a, b) => a.created_at.localeCompare(b.created_at));
   } catch {
     const items = getFallbackItems();
     return items
-      .map((item) => ({
-        ...item,
-        subcategory: normalizeOutboxSubcategory(item.parent_bucket, item.subcategory),
-      }))
+      .map((item) => hydrateOutboxItem(item))
       .sort((a, b) => a.created_at.localeCompare(b.created_at));
   }
 }
@@ -508,8 +550,7 @@ export async function requeueDeadLetterItem(id: string): Promise<void> {
   }
 
   const restoredPayload: OutboxItem = {
-    ...item.payload,
-    subcategory: normalizeOutboxSubcategory(item.payload.parent_bucket, item.payload.subcategory),
+    ...hydrateOutboxItem(item.payload),
     retry_count: 0,
     server_retry_count: 0,
     rollback_retry_count: 0,
@@ -617,16 +658,18 @@ async function flushOutbox(options: SyncOptions): Promise<SyncResult> {
         continue;
       }
 
+      const hydrated = hydrateOutboxItem(item);
       const payload = {
-        id: item.id,
-        date: item.date,
-        card: item.card,
-        parent_bucket: item.parent_bucket,
-        subcategory: normalizeOutboxSubcategory(item.parent_bucket, item.subcategory),
-        merchant: item.merchant,
-        gross_amount: item.gross_amount,
-        reimbursement: item.reimbursement,
-        currency: item.currency ?? "USD",
+        id: hydrated.id,
+        date: hydrated.date,
+        card: hydrated.card,
+        parent_bucket: hydrated.parent_bucket,
+        subcategory: hydrated.subcategory,
+        merchant: hydrated.merchant,
+        gross_amount: hydrated.gross_amount,
+        reimbursement: hydrated.reimbursement,
+        currency: hydrated.currency ?? "USD",
+        fx_rate: hydrated.fx_rate ?? null,
       };
 
       const headers: Record<string, string> = {

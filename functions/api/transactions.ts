@@ -3,7 +3,17 @@ import insertTransactionQuery from "../../queries/insert_transaction.sql";
 import selectDistinctMerchantsQuery from "../../queries/select_distinct_merchants.sql";
 import selectMonthSummaryQuery from "../../queries/select_month_summary.sql";
 import selectPaginatedTransactionsQuery from "../../queries/select_paginated_transactions.sql";
-import { BUCKET_SUBCATEGORIES } from "../../src/config/intake.ts";
+import {
+  BUCKET_SUBCATEGORIES,
+  fxProductIsFinite,
+  getCurrencyMaxAmount,
+  isFxConvertedCurrency,
+  isSupportedCurrency,
+  isZeroDecimalCurrency,
+  roundHalfAwayFromZero,
+  type TransactionCurrency,
+  TWO_DECIMAL_API_MAX_AMOUNT,
+} from "../../src/config/intake.ts";
 import { isValidDate } from "../../src/utils/date.ts";
 import { validateBearerToken } from "./auth.ts";
 import { logger } from "./logger.ts";
@@ -12,7 +22,7 @@ import { parseLimit, parseOffset } from "./query.ts";
 export { isValidDate };
 
 export const MAX_BODY_BYTES = 16_384;
-export const MAX_AMOUNT = 1_000_000;
+export const MAX_AMOUNT = TWO_DECIMAL_API_MAX_AMOUNT;
 const MAX_SEARCH_LENGTH = 100;
 
 const LEGACY_CATEGORIES: Record<string, readonly string[]> = {
@@ -89,6 +99,7 @@ export interface TransactionPayload {
   gross_amount: number;
   reimbursement?: number;
   currency?: string;
+  fx_rate?: number | null;
 }
 
 export interface TransactionRecord {
@@ -102,6 +113,7 @@ export interface TransactionRecord {
   reimbursement: number;
   net_spend: number;
   currency: string;
+  fx_rate?: number | null;
   created_at: string;
 }
 
@@ -193,6 +205,7 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
     gross_amount,
     reimbursement,
     currency,
+    fx_rate,
   } = body as Record<string, unknown>;
 
   if (id !== undefined && !boundedText(id, 128)) {
@@ -206,12 +219,27 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
   }
 
   if (
+    currency !== undefined &&
+    (!boundedText(currency, 3) || !isSupportedCurrency(currency.toUpperCase()))
+  ) {
+    logger.warn("Validation failed: currency must be a supported currency code if provided");
+    return false;
+  }
+
+  const resolvedCurrency: TransactionCurrency =
+    typeof currency === "string" ? (currency.toUpperCase() as TransactionCurrency) : "USD";
+  const maxAmount = getCurrencyMaxAmount(resolvedCurrency);
+
+  if (
     typeof gross_amount !== "number" ||
     !Number.isFinite(gross_amount) ||
     gross_amount === 0 ||
-    Math.abs(gross_amount) > MAX_AMOUNT
+    (isZeroDecimalCurrency(resolvedCurrency) && !Number.isInteger(gross_amount)) ||
+    Math.abs(gross_amount) > maxAmount
   ) {
-    logger.warn("Validation failed: gross_amount must be a non-zero finite number");
+    logger.warn(
+      "Validation failed: gross_amount must be a non-zero finite number, and an integer for TWD or VND",
+    );
     return false;
   }
 
@@ -221,12 +249,31 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
     (typeof reimbursement !== "number" ||
       !Number.isFinite(reimbursement) ||
       reimbursement < 0 ||
-      reimbursement > MAX_AMOUNT)
+      (isZeroDecimalCurrency(resolvedCurrency) && !Number.isInteger(reimbursement)) ||
+      reimbursement > maxAmount)
   ) {
     logger.warn(
-      "Validation failed: reimbursement must be a non-negative finite number if provided",
+      "Validation failed: reimbursement must be a non-negative finite number if provided, and an integer for TWD or VND",
     );
     return false;
+  }
+
+  if (fx_rate !== undefined && fx_rate !== null) {
+    if (
+      typeof fx_rate !== "number" ||
+      !Number.isFinite(fx_rate) ||
+      fx_rate <= 0 ||
+      !isFxConvertedCurrency(resolvedCurrency)
+    ) {
+      logger.warn(
+        "Validation failed: fx_rate must be a positive finite number for convertible currencies",
+      );
+      return false;
+    }
+    if (!fxProductIsFinite(gross_amount, fx_rate)) {
+      logger.warn("Validation failed: fx_rate overflows the converted USD amount");
+      return false;
+    }
   }
 
   if (gross_amount < 0 && typeof reimbursement === "number" && reimbursement !== 0) {
@@ -266,14 +313,6 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
 
   if (!validCategory(normalizeText(parent_bucket), normalizeText(subcategory))) {
     logger.warn("Validation failed: unsupported category pair");
-    return false;
-  }
-
-  if (
-    currency !== undefined &&
-    (!boundedText(currency, 3) || !["USD", "CAD"].includes(currency.toUpperCase()))
-  ) {
-    logger.warn("Validation failed: currency must be a non-empty string if provided");
     return false;
   }
 
@@ -323,10 +362,13 @@ export async function handlePost(
   const normalizedParentBucket = normalizeText(body.parent_bucket);
   const normalizedSubcategory = normalizeText(body.subcategory);
   const reimbursement = typeof body.reimbursement === "number" ? body.reimbursement : 0.0;
-  const currency =
+  const currency = (
     typeof body.currency === "string" && body.currency.trim().length > 0
       ? body.currency.trim().toUpperCase()
-      : "USD";
+      : "USD"
+  ) as TransactionCurrency;
+  const fxRate =
+    isFxConvertedCurrency(currency) && typeof body.fx_rate === "number" ? body.fx_rate : null;
 
   let canonicalMerchant: string;
   try {
@@ -351,6 +393,7 @@ export async function handlePost(
         body.gross_amount,
         reimbursement,
         currency,
+        fxRate,
       )
       .run();
 
@@ -443,7 +486,13 @@ export async function handleGet(
     ]);
 
     const totalCount = countResult?.total ?? 0;
-    const transactions = transactionsResult?.results ?? [];
+    const transactions = (transactionsResult?.results ?? []).map((tx) => {
+      if (tx.fx_rate === null || tx.fx_rate === undefined) {
+        const { fx_rate: _omitted, ...rest } = tx;
+        return rest;
+      }
+      return tx;
+    });
     const hasMore = offset + transactions.length < totalCount;
     const nextOffset = hasMore ? offset + transactions.length : null;
 
@@ -454,7 +503,7 @@ export async function handleGet(
       next_offset: nextOffset,
       month_summary: {
         month: targetMonth,
-        net_spend: Number(monthResult?.month_net_spend ?? 0),
+        net_spend: roundHalfAwayFromZero(Number(monthResult?.month_net_spend ?? 0), 2),
         total_count: Number(monthResult?.month_count ?? 0),
       },
     };

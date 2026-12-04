@@ -11,6 +11,7 @@ SELECT
     reimbursement,
     net_spend,
     currency,
+    fx_rate,
     created_at
 FROM transactions
 WHERE (?1 IS NULL OR merchant LIKE '%' || ?1 || '%' ESCAPE '\' OR card LIKE '%' || ?1 || '%' ESCAPE '\')

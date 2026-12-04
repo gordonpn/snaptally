@@ -1,4 +1,16 @@
-import { BUCKET_SUBCATEGORIES, DEFAULT_FREQUENT_MERCHANTS } from "../config/intake.ts";
+import {
+  BUCKET_SUBCATEGORIES,
+  convertToUsd,
+  DEFAULT_FREQUENT_MERCHANTS,
+  FX_CONVERTED_CURRENCIES,
+  type FxCurrency,
+  fxProductIsFinite,
+  getCurrencyKeypadMaxUnits,
+  isFxConvertedCurrency,
+  isSupportedCurrency,
+  isZeroDecimalCurrency,
+  SUPPORTED_CURRENCIES,
+} from "../config/intake.ts";
 import { getTodayDate } from "../utils/date.ts";
 import {
   DEFAULT_CANONICAL_RULES,
@@ -33,14 +45,16 @@ export interface RecentTransaction {
   reimbursement: number;
   net_spend: number;
   currency?: string;
+  fx_rate?: number | null;
   created_at: string;
 }
 
-export { BUCKET_SUBCATEGORIES, DEFAULT_FREQUENT_MERCHANTS };
+export { BUCKET_SUBCATEGORIES, DEFAULT_FREQUENT_MERCHANTS, SUPPORTED_CURRENCIES };
 export const CATEGORIES_BY_BUCKET = BUCKET_SUBCATEGORIES;
 export const TOKEN_STORAGE_KEY = "snaptally_api_token";
 export const CARDS_STORAGE_KEY = "snaptally_cards";
 export const MERCHANTS_STORAGE_KEY = "snaptally_merchants";
+export const FX_RATES_STORAGE_KEY = "snaptally_fx_rates";
 export const THEME_STYLE_STORAGE_KEY = "snaptally_theme_style";
 export const COLOR_SCHEME_STORAGE_KEY = "snaptally_color_scheme";
 
@@ -262,8 +276,14 @@ export function intakeForm() {
   return {
     // Keypad and amount state
     amountCents: 0,
-    maxCents: 10000000,
     currency: "USD" as TransactionCurrency,
+    currencies: [...SUPPORTED_CURRENCIES] as TransactionCurrency[],
+    fxCurrencies: [...FX_CONVERTED_CURRENCIES] as FxCurrency[],
+    fxRates: {} as Partial<Record<FxCurrency, number>>,
+    fxRateInput: "",
+    fxRateDirty: false,
+    fxCacheRefreshedWhileDirty: false,
+    fxRefreshSequence: 0,
 
     // Credit / Reimbursement sign state
     isNegative: false,
@@ -341,7 +361,48 @@ export function intakeForm() {
     isError: false,
 
     // Getters
+    get maxCents(): number {
+      return getCurrencyKeypadMaxUnits(this.currency);
+    },
+
+    get isFxCurrency(): boolean {
+      return isFxConvertedCurrency(this.currency);
+    },
+
+    get isZeroDecimal(): boolean {
+      return isZeroDecimalCurrency(this.currency);
+    },
+
+    get fxRate(): number | null {
+      if (!isFxConvertedCurrency(this.currency)) {
+        return null;
+      }
+      const trimmed = this.fxRateInput.trim();
+      if (!trimmed) {
+        return null;
+      }
+      const parsed = Number(trimmed);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    },
+
+    get hasInvalidFxRateInput(): boolean {
+      if (!isFxConvertedCurrency(this.currency)) {
+        return false;
+      }
+      const trimmed = this.fxRateInput.trim();
+      if (!trimmed) {
+        return false;
+      }
+      const parsed = Number(trimmed);
+      return (
+        !Number.isFinite(parsed) || parsed <= 0 || !fxProductIsFinite(this.grossAmount, parsed)
+      );
+    },
+
     get formattedAmount(): string {
+      if (isZeroDecimalCurrency(this.currency)) {
+        return this.amountCents.toLocaleString("en-US");
+      }
       return `$${(this.amountCents / 100).toFixed(2)}`;
     },
 
@@ -356,8 +417,26 @@ export function intakeForm() {
     },
 
     get grossAmount(): number {
-      const gross = this.amountCents / 100;
+      const gross = isZeroDecimalCurrency(this.currency)
+        ? this.amountCents
+        : this.amountCents / 100;
       return this.isNegative ? -gross : gross;
+    },
+
+    get usdEquivalent(): number | null {
+      if (this.hasInvalidFxRateInput) {
+        return null;
+      }
+      return convertToUsd(this.grossAmount, this.currency, this.fxRate);
+    },
+
+    get formattedUsdEquivalent(): string {
+      const converted = this.usdEquivalent;
+      if (converted === null || this.currency === "USD") {
+        return "";
+      }
+      const absFormatted = Math.abs(converted).toFixed(2);
+      return converted < 0 ? `-$${absFormatted}` : `$${absFormatted}`;
     },
 
     get netAmountCents(): number {
@@ -387,7 +466,112 @@ export function intakeForm() {
     },
 
     setCurrency(currency: TransactionCurrency): void {
+      if (!isSupportedCurrency(currency)) {
+        return;
+      }
       this.currency = currency;
+      if (this.amountCents > this.maxCents) {
+        this.amountCents = 0;
+      }
+      if (this.statusMessage === "Maximum amount reached") {
+        this.statusMessage = "";
+        this.isError = false;
+      }
+      this.fxRateDirty = false;
+      this.fxCacheRefreshedWhileDirty = false;
+      this.syncFxRateInputFromCache();
+    },
+
+    syncFxRateInputFromCache(): void {
+      if (!isFxConvertedCurrency(this.currency)) {
+        this.fxRateInput = "";
+        return;
+      }
+      const cached = this.fxRates[this.currency];
+      this.fxRateInput =
+        typeof cached === "number" && Number.isFinite(cached) && cached > 0 ? String(cached) : "";
+    },
+
+    updateFxRate(value: string): void {
+      this.fxRateDirty = true;
+      this.fxRateInput = value;
+      if (
+        this.statusMessage === "Please enter a valid positive FX rate or leave blank" &&
+        !this.hasInvalidFxRateInput
+      ) {
+        this.statusMessage = "";
+        this.isError = false;
+      }
+    },
+
+    persistFxRates(): void {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(FX_RATES_STORAGE_KEY, JSON.stringify(this.fxRates));
+        }
+      } catch {
+        // Storage restricted or unavailable
+      }
+    },
+
+    applyBackgroundFxRates(rates: Partial<Record<string, unknown>>): void {
+      const updates: Partial<Record<FxCurrency, number>> = {};
+      for (const [code, value] of Object.entries(rates)) {
+        const upper = code.trim().toUpperCase();
+        if (
+          isSupportedCurrency(upper) &&
+          isFxConvertedCurrency(upper) &&
+          typeof value === "number" &&
+          Number.isFinite(value) &&
+          value > 0
+        ) {
+          updates[upper] = value;
+        }
+      }
+      if (Object.keys(updates).length === 0) {
+        return;
+      }
+      this.fxRates = { ...this.fxRates, ...updates };
+      this.persistFxRates();
+      if (isFxConvertedCurrency(this.currency) && Object.hasOwn(updates, this.currency)) {
+        if (this.fxRateDirty) {
+          this.fxCacheRefreshedWhileDirty = true;
+        } else {
+          this.fxRateInput = String(updates[this.currency]);
+        }
+      }
+    },
+
+    async refreshFxRates(
+      fetcher?: () => Promise<Partial<Record<string, unknown>> | null | undefined>,
+    ): Promise<void> {
+      if (!fetcher) {
+        return;
+      }
+      const requestSequence = ++this.fxRefreshSequence;
+      try {
+        const rates = await fetcher();
+        if (requestSequence !== this.fxRefreshSequence) {
+          return;
+        }
+        if (rates && typeof rates === "object" && !Array.isArray(rates)) {
+          this.applyBackgroundFxRates(rates);
+        }
+      } catch {
+        // Silently preserve existing cached FX rates on network or parse failure
+      }
+    },
+
+    formatOutboxAmount(amount: number, currency?: string): string {
+      const upper = typeof currency === "string" ? currency.trim().toUpperCase() : "USD";
+      const resolved: TransactionCurrency = isSupportedCurrency(upper) ? upper : "USD";
+      const decimals = isZeroDecimalCurrency(resolved) ? 0 : 2;
+      return amount.toLocaleString("en-US", {
+        style: "currency",
+        currency: resolved,
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
     },
 
     get subcategories(): string[] {
@@ -1311,6 +1495,7 @@ export function intakeForm() {
               reimbursement: item.reimbursement,
               net_spend: item.gross_amount - item.reimbursement,
               currency: item.currency ?? "USD",
+              ...(item.fx_rate != null ? { fx_rate: item.fx_rate } : {}),
               created_at: item.created_at,
             };
             this.recentlySyncedTransactions = [
@@ -1452,7 +1637,33 @@ export function intakeForm() {
         } catch {
           // Storage restricted or unavailable
         }
+
+        try {
+          const storedFxRates = storage.getItem(FX_RATES_STORAGE_KEY);
+          if (storedFxRates) {
+            const parsed = JSON.parse(storedFxRates) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const loaded: Partial<Record<FxCurrency, number>> = {};
+              for (const [code, rate] of Object.entries(parsed as Record<string, unknown>)) {
+                const upper = code.trim().toUpperCase();
+                if (
+                  isSupportedCurrency(upper) &&
+                  isFxConvertedCurrency(upper) &&
+                  typeof rate === "number" &&
+                  Number.isFinite(rate) &&
+                  rate > 0
+                ) {
+                  loaded[upper] = rate;
+                }
+              }
+              this.fxRates = loaded;
+            }
+          }
+        } catch {
+          // Storage restricted or unavailable
+        }
       }
+      this.syncFxRateInputFromCache();
 
       if (typeof document !== "undefined") {
         if (this.themeStyle === "flat") {
@@ -1511,16 +1722,40 @@ export function intakeForm() {
         return false;
       }
 
+      if (this.hasInvalidFxRateInput) {
+        this.isError = true;
+        this.statusMessage = "Please enter a valid positive FX rate or leave blank";
+        return false;
+      }
+
       this.loading = true;
       try {
         const isCredit = this.isNegative;
-        const submittedAmountCents = this.amountCents;
-        const submittedGrossAmount = isCredit
-          ? -(submittedAmountCents / 100)
-          : submittedAmountCents / 100;
+        const submittedCurrency = this.currency;
+        const submittedAmountUnits = this.amountCents;
+        const zeroDecimal = isZeroDecimalCurrency(submittedCurrency);
+        const submittedAbsGross = zeroDecimal ? submittedAmountUnits : submittedAmountUnits / 100;
+        const submittedGrossAmount = isCredit ? -submittedAbsGross : submittedAbsGross;
         const submittedReimbursement = 0.0;
-        const formattedGross = (submittedAmountCents / 100).toFixed(2);
-        const currencyLabel = this.currency === "CAD" ? "CAD " : "";
+        const submittedFxRate = isFxConvertedCurrency(submittedCurrency) ? this.fxRate : null;
+        const formattedGross = zeroDecimal
+          ? submittedAbsGross.toLocaleString("en-US")
+          : submittedAbsGross.toFixed(2);
+        const currencyPrefix =
+          submittedCurrency === "USD"
+            ? "$"
+            : zeroDecimal
+              ? `${submittedCurrency} `
+              : `${submittedCurrency} $`;
+
+        if (
+          isFxConvertedCurrency(submittedCurrency) &&
+          submittedFxRate !== null &&
+          !this.fxCacheRefreshedWhileDirty
+        ) {
+          this.fxRates = { ...this.fxRates, [submittedCurrency]: submittedFxRate };
+          this.persistFxRates();
+        }
 
         const outboxItem: OutboxItem = {
           id:
@@ -1534,7 +1769,8 @@ export function intakeForm() {
           merchant: trimmedMerchant,
           gross_amount: submittedGrossAmount,
           reimbursement: submittedReimbursement,
-          currency: this.currency,
+          currency: submittedCurrency,
+          fx_rate: submittedFxRate,
           created_at: new Date().toISOString(),
         };
 
@@ -1553,13 +1789,16 @@ export function intakeForm() {
 
         // 2. 0ms UI reset
         if (isCredit) {
-          this.statusMessage = `Saved credit of ${currencyLabel}$${formattedGross} at ${trimmedMerchant}`;
+          this.statusMessage = `Saved credit of ${currencyPrefix}${formattedGross} at ${trimmedMerchant}`;
         } else {
-          this.statusMessage = `Saved ${currencyLabel}$${formattedGross} at ${trimmedMerchant}`;
+          this.statusMessage = `Saved ${currencyPrefix}${formattedGross} at ${trimmedMerchant}`;
         }
         this.isError = false;
         this.amountCents = 0;
         this.isNegative = false;
+        this.fxRateDirty = false;
+        this.fxCacheRefreshedWhileDirty = false;
+        this.syncFxRateInputFromCache();
         this.categoryManuallySelected = false;
         this.cardManuallySelected = false;
         this.merchantInferenceRequested = false;

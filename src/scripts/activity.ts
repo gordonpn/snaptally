@@ -1,3 +1,4 @@
+import { formatStoredAmount } from "../config/intake.ts";
 import {
   formatDateHeading,
   formatMonthName,
@@ -85,14 +86,6 @@ function validCache(value: ActivityCache): boolean {
         Number.isFinite(value.monthSummary.net_spend) &&
         Number.isSafeInteger(value.monthSummary.total_count)))
   );
-}
-
-function formatSignedAmount(tx: ActivityTransaction): string {
-  const net = Number(tx.net_spend);
-  const abs = Math.abs(net).toFixed(2);
-  if (net < 0) return `-$${abs}`;
-  if (tx.parent_bucket === "Income") return `+$${abs}`;
-  return `$${abs}`;
 }
 
 /**
@@ -223,14 +216,12 @@ export function activityView() {
       return formatTransactionTime(createdAt);
     },
 
-    formatAmount(tx: ActivityTransaction): string {
-      const currencyPrefix = tx.currency === "CAD" ? "CAD " : "";
-      return `${currencyPrefix}${formatSignedAmount(tx)}`;
+    formatActivityAmount(tx: ActivityTransaction): string {
+      return formatStoredAmount(tx.net_spend, tx.currency, tx.parent_bucket === "Income");
     },
 
-    formatDialogAmount(tx: ActivityTransaction): string {
-      const currency = tx.currency || "USD";
-      return `${currency} ${formatSignedAmount(tx)}`;
+    formatActivityGross(tx: ActivityTransaction): string {
+      return formatStoredAmount(tx.gross_amount, tx.currency, false);
     },
 
     amountColorClass(tx: ActivityTransaction): string {

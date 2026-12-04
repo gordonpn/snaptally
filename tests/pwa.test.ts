@@ -421,7 +421,7 @@ describe("PWA HTML Head and Meta Tags in Layout", () => {
 });
 
 describe("Currency selection and display", () => {
-  it("provides accessible USD and CAD controls and labels CAD activity", () => {
+  it("provides accessible currency controls and labels activity in the stored currency", () => {
     const indexPath = path.join(ROOT_DIR, "src", "pages", "index.astro");
     const activityPath = path.join(ROOT_DIR, "src", "pages", "activity.astro");
     const indexContent = fs.readFileSync(indexPath, "utf-8");
@@ -442,13 +442,11 @@ describe("Currency selection and display", () => {
     assert.match(indexContent, /:aria-pressed="currency === 'USD'"/);
     assert.match(indexContent, /:aria-pressed="currency === 'CAD'"/);
 
-    assert.match(activityContent, /tx\.currency === 'CAD'/);
-    assert.match(activityContent, />CAD<\/span>/);
-    assert.match(activityContent, /tx\.currency === 'CAD' \? 'CAD ' : ''/);
-    assert.match(
-      activityContent,
-      /Gross: <span x-text="tx\.currency === 'CAD' \? 'CAD ' : ''"><\/span>\$/,
-    );
+    assert.match(activityContent, /tx\.currency !== 'USD'/);
+    assert.match(activityContent, /x-text="tx\.currency"/);
+    assert.match(activityContent, /formatActivityAmount\(tx\)/);
+    assert.match(activityContent, /formatActivityGross\(tx\)/);
+    assert.match(activityContent, /formatActivityAmount\(pendingDeleteTx\)/);
   });
 });
 

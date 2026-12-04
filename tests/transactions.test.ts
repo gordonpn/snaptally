@@ -192,11 +192,111 @@ describe("isValidPayload", () => {
   it("accepts a payload with a valid currency", () => {
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "USD" }), true);
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD" }), true);
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "TWD", gross_amount: 350, reimbursement: 0 }),
+      true,
+    );
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "HKD" }), true);
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "VND", gross_amount: 50_000, reimbursement: 0 }),
+      true,
+    );
+  });
+
+  it("enforces per-currency caps and fx_rate rules", () => {
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "VND",
+        gross_amount: 50_000_000,
+        reimbursement: 0,
+        fx_rate: 0.00004,
+      }),
+      true,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "TWD",
+        gross_amount: 100_000_000,
+        reimbursement: 0,
+        fx_rate: null,
+      }),
+      true,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "TWD",
+        gross_amount: 350.4,
+        reimbursement: 0,
+      }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "VND",
+        gross_amount: 50000,
+        reimbursement: 1.5,
+      }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "HKD",
+        gross_amount: 0.01,
+        reimbursement: 0,
+        fx_rate: Number.MAX_VALUE,
+      }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "VND", gross_amount: 100_000_001 }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "HKD", gross_amount: 1_000_001 }),
+      false,
+    );
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "USD", fx_rate: 1.0 }), false);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD", fx_rate: 0.72 }), false);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "TWD", fx_rate: 0 }), false);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "TWD", fx_rate: -0.03 }), false);
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "TWD", fx_rate: Number.NaN }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "TWD", fx_rate: Number.POSITIVE_INFINITY }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "TWD", fx_rate: "0.03" }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "TWD", gross_amount: 2, fx_rate: 1e308 }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "VND",
+        gross_amount: -50_000,
+        reimbursement: 0,
+        fx_rate: 0.0000395,
+      }),
+      true,
+    );
   });
 
   it("rejects invalid currency fields when provided", () => {
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "" }), false);
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "   " }), false);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "EUR" }), false);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "JPY" }), false);
     assert.strictEqual(isValidPayload({ ...validPayload, currency: 123 }), false);
     assert.strictEqual(isValidPayload({ ...validPayload, currency: null }), false);
   });
@@ -582,6 +682,7 @@ describe("handlePost", () => {
       25.5,
       5.0,
       "USD",
+      null,
     ]);
   });
 
@@ -644,6 +745,7 @@ describe("handlePost", () => {
       -35.0,
       0.0,
       "USD",
+      null,
     ]);
   });
 
@@ -703,6 +805,7 @@ describe("handlePost", () => {
       18.0,
       0.0,
       "USD",
+      null,
     ]);
   });
 
@@ -909,6 +1012,7 @@ describe("handlePost", () => {
       42.5,
       2.5,
       "USD",
+      null,
     ]);
   });
 
@@ -974,6 +1078,7 @@ describe("handlePost", () => {
       3.99,
       0.0,
       "USD",
+      null,
     ]);
   });
 
@@ -1040,6 +1145,110 @@ describe("handlePost", () => {
       32.5,
       0.0,
       "CAD",
+      null,
+    ]);
+  });
+
+  it("inserts foreign cash transaction with fx_rate and null-rate foreign cash", async () => {
+    let boundArgs: unknown[] = [];
+
+    const mockDb = {
+      prepare(query: string) {
+        if (query === selectDistinctMerchantsQuery) {
+          return {
+            async all() {
+              return { results: [] };
+            },
+          };
+        }
+        assert.strictEqual(query, dummyQuery);
+        return {
+          bind(...args: unknown[]) {
+            boundArgs = args;
+            return {
+              async run() {
+                return { success: true };
+              },
+            };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const ratedRes = await handlePost(
+      new Request("http://localhost/api/transactions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${validToken}`,
+        },
+        body: JSON.stringify({
+          date: "2026-12-15",
+          card: "Cash",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Dining",
+          merchant: "Pho Hoa",
+          gross_amount: 1_500_000,
+          currency: "vnd",
+          fx_rate: 0.0000395,
+        }),
+      }),
+      mockDb,
+      dummyQuery,
+      validToken,
+      selectDistinctMerchantsQuery,
+    );
+    assert.strictEqual(ratedRes.status, 201);
+    const ratedData = (await ratedRes.json()) as { id: string };
+    assert.deepStrictEqual(boundArgs, [
+      ratedData.id,
+      "2026-12-15",
+      "Cash",
+      "Guilt-Free",
+      "Dining",
+      "Pho Hoa",
+      1_500_000,
+      0.0,
+      "VND",
+      0.0000395,
+    ]);
+
+    const unratedRes = await handlePost(
+      new Request("http://localhost/api/transactions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${validToken}`,
+        },
+        body: JSON.stringify({
+          date: "2026-12-16",
+          card: "Cash",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Coffee & Snacks",
+          merchant: "Night Market",
+          gross_amount: 350,
+          currency: "TWD",
+          fx_rate: null,
+        }),
+      }),
+      mockDb,
+      dummyQuery,
+      validToken,
+      selectDistinctMerchantsQuery,
+    );
+    assert.strictEqual(unratedRes.status, 201);
+    const unratedData = (await unratedRes.json()) as { id: string };
+    assert.deepStrictEqual(boundArgs, [
+      unratedData.id,
+      "2026-12-16",
+      "Cash",
+      "Guilt-Free",
+      "Coffee & Snacks",
+      "Night Market",
+      350,
+      0.0,
+      "TWD",
+      null,
     ]);
   });
 
@@ -1171,6 +1380,10 @@ describe("Database Schema and Migrations", () => {
       resolve("migrations/0005_add_currency_to_transactions.sql"),
       "utf-8",
     );
+    const migration8Sql = readFileSync(
+      resolve("migrations/0008_add_fx_rate_to_transactions.sql"),
+      "utf-8",
+    );
 
     const db = new DatabaseSync(":memory:");
     db.exec(initSql);
@@ -1185,6 +1398,7 @@ describe("Database Schema and Migrations", () => {
     db.exec(migration3Sql);
     db.exec(migration4Sql);
     db.exec(migration5Sql);
+    db.exec(migration8Sql);
 
     const migratedRow = db
       .prepare("SELECT * FROM transactions WHERE id = ?")

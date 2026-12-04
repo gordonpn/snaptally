@@ -7,6 +7,7 @@ import {
   computeCardUsage,
   intakeForm as createIntakeForm,
   DEFAULT_FREQUENT_MERCHANTS,
+  FX_RATES_STORAGE_KEY,
   getTodayDate,
   MERCHANTS_STORAGE_KEY,
   parseTimestamp,
@@ -16,7 +17,13 @@ import {
   THEME_STYLE_STORAGE_KEY,
   TOKEN_STORAGE_KEY,
 } from "../src/scripts/intake-form.ts";
-import { clearDeadLetterQueue, clearOutbox, clearRetryTimer } from "../src/scripts/outbox.ts";
+import {
+  clearDeadLetterQueue,
+  clearOutbox,
+  clearRetryTimer,
+  getOutbox,
+  type TransactionCurrency,
+} from "../src/scripts/outbox.ts";
 
 import { isolateBrowser, trackForm } from "./browser-fixture.ts";
 
@@ -3316,5 +3323,214 @@ describe("Merchant autocomplete coverage and matching gaps (Issue #162)", () => 
 
     form.updateMerchant("Medium Rare");
     assert.deepStrictEqual(form.merchantSuggestions, ["Medium Rare Restaurant"]);
+  });
+});
+
+describe("Native Travel Currencies & FX Rate Intake (Issue #215)", () => {
+  it("enters TWD and VND as integer major units without cents shift and caps at 100,000,000", () => {
+    const form = intakeForm();
+    form.setCurrency("VND");
+    assert.strictEqual(form.isZeroDecimal, true);
+    assert.strictEqual(form.isFxCurrency, true);
+    assert.strictEqual(form.maxCents, 100_000_000);
+    assert.strictEqual(form.formattedAmount, "0");
+
+    for (const d of [2, 5, 0, 0, 0, 0, 0]) {
+      form.pressDigit(d);
+    }
+    assert.strictEqual(form.amountCents, 2_500_000);
+    assert.strictEqual(form.grossAmount, 2_500_000);
+    assert.strictEqual(form.formattedAmount, "2,500,000");
+
+    form.amountCents = 100_000_000;
+    form.pressDigit(1);
+    assert.strictEqual(form.amountCents, 100_000_000);
+    assert.strictEqual(form.statusMessage, "Maximum amount reached");
+    assert.strictEqual(form.isError, true);
+
+    form.setCurrency("TWD");
+    assert.strictEqual(form.isZeroDecimal, true);
+    assert.strictEqual(form.statusMessage, "");
+    form.pressClear();
+    form.pressDigit(3);
+    form.pressDigit(5);
+    form.pressDigit(0);
+    assert.strictEqual(form.grossAmount, 350);
+    assert.strictEqual(form.formattedAmount, "350");
+
+    // Switching back to 2-decimal currency resets only if above 2-decimal keypad max
+    form.amountCents = 50_000_000;
+    form.setCurrency("HKD");
+    assert.strictEqual(form.isZeroDecimal, false);
+    assert.strictEqual(form.amountCents, 0);
+    assert.strictEqual(form.maxCents, 10_000_000);
+    form.pressDigit(8);
+    form.pressDigit(8);
+    form.pressDigit(5);
+    form.pressDigit(0);
+    assert.strictEqual(form.grossAmount, 88.5);
+    assert.strictEqual(form.formattedAmount, "$88.50");
+  });
+
+  it("ignores unsupported currencies and never applies fx_rate to USD or CAD", () => {
+    const form = intakeForm();
+    form.setCurrency("EUR" as TransactionCurrency);
+    assert.strictEqual(form.currency, "USD");
+
+    form.applyBackgroundFxRates({ USD: 1.25, CAD: 0.72, TWD: 0.031, HKD: -1, VND: 0 });
+    assert.deepStrictEqual(form.fxRates, { TWD: 0.031 });
+    assert.strictEqual(form.fxRate, null);
+    assert.strictEqual(form.formattedUsdEquivalent, "");
+
+    form.pressDigit(5);
+    form.pressDigit(0);
+    form.pressDigit(0);
+    assert.strictEqual(form.usdEquivalent, 5);
+    assert.strictEqual(form.formattedUsdEquivalent, "");
+
+    form.setCurrency("CAD");
+    assert.strictEqual(form.isFxCurrency, false);
+    assert.strictEqual(form.fxRate, null);
+    assert.strictEqual(form.usdEquivalent, null);
+    assert.strictEqual(form.formattedUsdEquivalent, "");
+  });
+
+  it("saves native cash in 0ms offline when cached fx_rate is null without fabricating USD", async () => {
+    const form = intakeForm();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("Offline");
+    };
+
+    try {
+      form.setCurrency("TWD");
+      assert.strictEqual(form.fxRate, null);
+      assert.strictEqual(form.usdEquivalent, null);
+      assert.strictEqual(form.formattedUsdEquivalent, "");
+
+      form.card = "Cash";
+      form.merchant = "Night Market";
+      form.pressDigit(3);
+      form.pressDigit(5);
+      form.pressDigit(0);
+
+      const saved = await form.submitTransaction();
+      assert.strictEqual(saved, true);
+      assert.strictEqual(form.statusMessage, "Saved TWD 350 at Night Market");
+
+      const items = await getOutbox();
+      assert.strictEqual(items.length, 1);
+      assert.strictEqual(items[0].currency, "TWD");
+      assert.strictEqual(items[0].gross_amount, 350);
+      assert.strictEqual(items[0].fx_rate, null);
+    } finally {
+      await form.syncTask;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("protects a manually edited fx_rate from background refresh before submit without altering saved rows", async () => {
+    const mockStorage = new MockLocalStorage();
+    mockStorage.setItem(FX_RATES_STORAGE_KEY, JSON.stringify({ TWD: 0.031, VND: 0.000039 }));
+    const originalLocalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      value: mockStorage,
+      writable: true,
+      configurable: true,
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("Offline");
+    };
+
+    try {
+      const form = intakeForm();
+      form.init();
+      form.setCurrency("TWD");
+      assert.strictEqual(form.fxRateInput, "0.031");
+      assert.strictEqual(form.fxRate, 0.031);
+
+      // User manually edits rate to realized ATM rate
+      form.updateFxRate("0.0325");
+      assert.strictEqual(form.fxRateDirty, true);
+      assert.strictEqual(form.fxRate, 0.0325);
+
+      // Background refresh arrives before submit
+      await form.refreshFxRates(async () => ({ TWD: 0.0305, HKD: 0.128 }));
+      assert.strictEqual(form.fxRates.TWD, 0.0305);
+      assert.strictEqual(form.fxRates.HKD, 0.128);
+      // Dirty field must NOT be overwritten
+      assert.strictEqual(form.fxRateInput, "0.0325");
+      assert.strictEqual(form.fxRate, 0.0325);
+
+      form.card = "Cash";
+      form.merchant = "Taipei 101 Food";
+      form.pressDigit(4);
+      form.pressDigit(0);
+      form.pressDigit(0);
+      assert.strictEqual(form.usdEquivalent, 13);
+      assert.strictEqual(form.formattedUsdEquivalent, "$13.00");
+
+      const firstSaved = await form.submitTransaction();
+      assert.strictEqual(firstSaved, true);
+      await form.syncTask;
+
+      // Subsequent entry gets the background-refreshed rate from cache
+      assert.strictEqual(form.fxRateDirty, false);
+      assert.strictEqual(form.fxRateInput, "0.0305");
+
+      // Second save at refreshed rate must not modify first already-saved row
+      form.card = "Cash";
+      form.merchant = "Tea Stand";
+      form.pressDigit(1);
+      form.pressDigit(0);
+      form.pressDigit(0);
+      await form.submitTransaction();
+      await form.syncTask;
+
+      const items = await getOutbox();
+      assert.strictEqual(items.length, 2);
+      assert.strictEqual(items[0].fx_rate, 0.0325);
+      assert.strictEqual(items[1].fx_rate, 0.0305);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: originalLocalStorage,
+        writable: true,
+        configurable: true,
+      });
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("blocks submit on invalid non-empty fx_rate and formats outbox drawer currencies cleanly", async () => {
+    const form = intakeForm();
+    form.setCurrency("VND");
+    form.card = "Cash";
+    form.merchant = "Pho";
+    form.pressDigit(5);
+    form.pressDigit(0);
+    form.pressDigit(0);
+    form.pressDigit(0);
+    form.pressDigit(0);
+    form.updateFxRate("-0.5");
+
+    const blocked = await form.submitTransaction();
+    assert.strictEqual(blocked, false);
+    assert.strictEqual(form.isError, true);
+    assert.strictEqual(form.statusMessage, "Please enter a valid positive FX rate or leave blank");
+
+    form.updateFxRate("1e308");
+    assert.strictEqual(form.hasInvalidFxRateInput, true);
+    assert.strictEqual(form.formattedUsdEquivalent, "");
+    const overflowBlocked = await form.submitTransaction();
+    assert.strictEqual(overflowBlocked, false);
+
+    form.updateFxRate("");
+    assert.strictEqual(form.hasInvalidFxRateInput, false);
+    assert.strictEqual(form.statusMessage, "");
+    assert.strictEqual(form.formatOutboxAmount(350, "TWD"), "NT$350");
+    assert.strictEqual(form.formatOutboxAmount(50000, "VND"), "₫50,000");
+    assert.strictEqual(form.formatOutboxAmount(88.5, "HKD"), "HK$88.50");
   });
 });
