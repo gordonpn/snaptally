@@ -34,7 +34,7 @@ SnapTally is a single-user personal **Cash-Flow and Spending Decision System**. 
 
 ### Horizon 2: Home Overview and Direction (Post-December 12, 2026)
 
-1. **Longitudinal aggregation (`#42`) and Home Overview (`#44`):** Non-resetting Rolling 30d/90d/365d, Carryover/Rollover envelopes, cumulative YTD trajectory, `1st-N` MTD comparisons, CSP income-to-bucket allocation, and deterministic anomaly flags (`1.30x` + `$75` gate).
+1. **Longitudinal aggregation (`#264`) and Home Overview (`#44`):** Non-resetting Rolling 30d/90d/365d, Carryover/Rollover envelopes, cumulative YTD trajectory, `1st-N` MTD comparisons, CSP income-to-bucket allocation, and deterministic anomaly flags (`1.30x` + `$75` gate).
 2. **Data portability (`#226`):** Simple authenticated CSV export for local backups.
 
 ## 5. Explicit Cuts, Deferrals, and Retirements
