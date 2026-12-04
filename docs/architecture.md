@@ -158,7 +158,7 @@ Both endpoints use the single-user shared bearer token and the common authentica
 
 The shared limiter allows 120 requests and 20 authentication failures per client network per minute. Exceeding either limit returns HTTP 429 with `Retry-After` in seconds and `Cache-Control: no-store`.
 
-- **Monthly breakdown**: Returns totals for `Fixed Costs`, `Investments`, `Savings`, and `Guilt-Free`. It reports Income and unrecognized categories separately from those totals. Guilt-Free pacing divides the monthly target minus net spend by remaining UTC days, including today. It returns a null daily rate for past months.
+- **Monthly breakdown**: Returns totals for `Fixed Costs`, `Investments`, `Savings`, and `Guilt-Free`. It reports Income and unrecognized categories separately from those totals. Guilt-Free pacing divides the monthly target minus net spend by the remaining UTC days. The current month includes today. A future month uses every day in that month. A past month has no remaining days, so the daily rate is null.
 - **Category breakdown**: Requires a `bucket` matching one of the four analysis buckets. An invalid or missing bucket returns HTTP 400. The response contains recognized subcategories and targets for that bucket. It reports unrecognized categories in the selected bucket separately.
 - **Currency and taxonomy**: Responses report USD net spend. The initial shipped queries aggregate USD transactions only and exclude CAD. The analysis taxonomy maps stored `Savings / Investments` records to the `Investments` analysis bucket without rewriting stored categories.
 
