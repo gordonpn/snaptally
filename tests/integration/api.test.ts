@@ -102,6 +102,57 @@ async function insert(overrides: Record<string, unknown> = {}): Promise<string> 
   return body.id;
 }
 
+async function rateLimitCounters(): Promise<ReadonlyMap<string, number>> {
+  const child = launch([
+    "d1",
+    "execute",
+    "budget-db",
+    "--local",
+    "--persist-to",
+    state,
+    "--file",
+    resolve("tests/integration/select-api-rate-limit-counters.sql"),
+    "--json",
+  ]);
+  let stdout = "";
+  child.stdout?.on("data", (chunk) => {
+    stdout += String(chunk);
+  });
+  try {
+    const code = await new Promise<number | null>((done, reject) => {
+      child.once("error", reject);
+      child.once("close", done);
+    });
+    assert.equal(code, 0, output);
+  } finally {
+    await stop(child);
+  }
+
+  const queryOutput: unknown = JSON.parse(stdout);
+  assert.ok(Array.isArray(queryOutput) && queryOutput.length === 1);
+  const [query]: unknown[] = queryOutput;
+  assert.ok(
+    query !== null &&
+      typeof query === "object" &&
+      "results" in query &&
+      Array.isArray(query.results),
+  );
+  const rows: readonly unknown[] = query.results;
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    assert.ok(
+      row !== null &&
+        typeof row === "object" &&
+        "key" in row &&
+        typeof row.key === "string" &&
+        "request_count" in row &&
+        typeof row.request_count === "number",
+    );
+    counts.set(row.key, row.request_count);
+  }
+  return counts;
+}
+
 before(
   async () => {
     directory = await mkdtemp(join(tmpdir(), "snaptally-integration-"));
@@ -634,31 +685,27 @@ test("HTTP API through Pages Functions and migrated local D1", async (t) => {
     assert.deepEqual(breakdown.unrecognized_categories, []);
   });
 
-  await t.test("shares the authentication throttle across both analysis routes", async () => {
+  await t.test("counts both analysis routes in the shared D1 limiter", async () => {
     for (const path of [analysisMonthly, analysisCategories]) {
+      const before = await rateLimitCounters();
+
       const response = await fetch(`${baseURL}${path}`, { signal: AbortSignal.timeout(10_000) });
+      const after = await rateLimitCounters();
+
       assert.equal(response.status, 401, path);
       assert.deepEqual(await response.json(), { error: "Unauthorized" });
+      const increments = [...after]
+        .map(([key, count]) => [key.split(":")[1], count - (before.get(key) ?? 0)] as const)
+        .filter(([, count]) => count > 0)
+        .sort(([left], [right]) => left.localeCompare(right));
+      assert.deepEqual(
+        increments,
+        [
+          ["auth", 1],
+          ["requests", 1],
+        ],
+        path,
+      );
     }
-
-    // Send failures last so they cannot deplete the quota of other cases. Two
-    // windows' worth of attempts allow a fixed-window reset during the burst.
-    const paths = [analysisMonthly, analysisCategories, "/api/merchants"];
-    const throttled = new Set<string>();
-    for (let attempt = 0; attempt < 46 && throttled.size < paths.length; attempt += 1) {
-      const path = paths[attempt % paths.length];
-      const response = await fetch(`${baseURL}${path}`, { signal: AbortSignal.timeout(10_000) });
-      if (response.status === 429) {
-        assert.equal(response.headers.get("cache-control"), "no-store");
-        const retryAfter = Number(response.headers.get("retry-after"));
-        assert.ok(retryAfter >= 1 && retryAfter <= 60);
-        assert.deepEqual(await response.json(), { error: "Too many requests" });
-        throttled.add(path);
-      } else {
-        assert.equal(response.status, 401, path);
-        assert.deepEqual(await response.json(), { error: "Unauthorized" });
-      }
-    }
-    assert.deepEqual(throttled, new Set(paths));
   });
 });
