@@ -293,4 +293,51 @@ describe("Preview Mock Mode", () => {
       false,
     );
   });
+
+  it("handles DELETE /api/transactions/:id in preview mode and returns 404 when absent", async () => {
+    const reference = new Date();
+    const seed = createSeedTransactions(reference);
+    localStorage.setItem(PREVIEW_TRANSACTIONS_KEY, JSON.stringify(seed));
+
+    const fakeWindow = {
+      location: { origin: "https://preview.pages.dev" },
+      fetch: async () => new Response("native", { status: 200 }),
+    } as unknown as Window & typeof globalThis;
+
+    Object.defineProperty(globalThis, "window", {
+      value: fakeWindow,
+      configurable: true,
+      writable: true,
+    });
+
+    installPreviewFetchMock();
+
+    const delRes = await fakeWindow.fetch("/api/transactions/demo-tx-1", {
+      method: "DELETE",
+    });
+    assert.strictEqual(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { ok: true, id: "demo-tx-1" });
+    assert.strictEqual(
+      loadPreviewTransactions().some((tx) => tx.id === "demo-tx-1"),
+      false,
+    );
+
+    const missingRes = await handlePreviewApiRequest(
+      new URL("https://preview.pages.dev/api/transactions/demo-tx-1"),
+      { method: "DELETE" },
+    );
+    assert.strictEqual(missingRes.status, 404);
+
+    const blankRes = await handlePreviewApiRequest(
+      new URL("https://preview.pages.dev/api/transactions/%20%20"),
+      { method: "DELETE" },
+    );
+    assert.strictEqual(blankRes.status, 400);
+
+    const badEncodingRes = await handlePreviewApiRequest(
+      new URL("https://preview.pages.dev/api/transactions/%E0%A4%A"),
+      { method: "DELETE" },
+    );
+    assert.strictEqual(badEncodingRes.status, 400);
+  });
 });

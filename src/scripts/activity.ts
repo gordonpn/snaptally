@@ -86,6 +86,14 @@ function validCache(value: ActivityCache): boolean {
   );
 }
 
+function formatSignedAmount(tx: ActivityTransaction): string {
+  const net = Number(tx.net_spend);
+  const abs = Math.abs(net).toFixed(2);
+  if (net < 0) return `-$${abs}`;
+  if (tx.parent_bucket === "Income") return `+$${abs}`;
+  return `$${abs}`;
+}
+
 /**
  * Creates state and actions for the fullscreen activity log view.
  */
@@ -100,7 +108,10 @@ export function activityView() {
     loading: false,
     loadingMore: false,
     error: null as string | null,
+    deleteError: null as string | null,
     showingCached: false,
+    pendingDeleteTx: null as ActivityTransaction | null,
+    deleting: false,
     searchQuery: "",
     selectedBucket: "",
     monthSummary: null as ActivityMonthSummary | null,
@@ -161,8 +172,8 @@ export function activityView() {
       }
     },
 
-    loadInitial(): void {
-      this.fetchTransactions(true);
+    loadInitial(preserveOnError = false): Promise<void> {
+      return this.fetchTransactions(true, preserveOnError);
     },
 
     loadMore(): void {
@@ -206,12 +217,110 @@ export function activityView() {
       return formatTransactionTime(createdAt);
     },
 
-    async fetchTransactions(reset: boolean): Promise<void> {
+    formatAmount(tx: ActivityTransaction): string {
+      const currencyPrefix = tx.currency === "CAD" ? "CAD " : "";
+      return `${currencyPrefix}${formatSignedAmount(tx)}`;
+    },
+
+    formatDialogAmount(tx: ActivityTransaction): string {
+      const currency = tx.currency || "USD";
+      return `${currency} ${formatSignedAmount(tx)}`;
+    },
+
+    amountColorClass(tx: ActivityTransaction): string {
+      const net = Number(tx.net_spend);
+      if (net < 0) return "text-secondary";
+      if (tx.parent_bucket === "Income") return "text-success";
+      return "text-neu-text";
+    },
+
+    openDeleteConfirm(tx: ActivityTransaction): void {
+      if (this.showingCached || this.deleting) {
+        return;
+      }
+      this.deleteError = null;
+      this.pendingDeleteTx = tx;
+    },
+
+    cancelDelete(): void {
+      if (this.deleting) {
+        return;
+      }
+      this.pendingDeleteTx = null;
+    },
+
+    dismissDeleteError(): void {
+      this.deleteError = null;
+    },
+
+    async confirmDelete(): Promise<void> {
+      if (!this.pendingDeleteTx || this.deleting || this.showingCached) {
+        return;
+      }
+
+      const target = this.pendingDeleteTx;
+      this.deleting = true;
+      this.deleteError = null;
+
+      const headers: Record<string, string> = {};
+      if (this.token) {
+        headers.Authorization = `Bearer ${this.token.trim()}`;
+      }
+
+      try {
+        const response = await fetch(`/api/transactions/${encodeURIComponent(target.id)}`, {
+          method: "DELETE",
+          headers,
+        });
+
+        if (!response.ok) {
+          if (response.status === 401 || response.status === 403) {
+            this.deleteError =
+              "Unauthorized. Please configure your API token in Settings on the home page.";
+            try {
+              localStorage.removeItem(ACTIVITY_CACHE_KEY);
+            } catch {
+              /* Storage unavailable. */
+            }
+          } else if (response.status === 404) {
+            this.deleteError = "Transaction not found. Refresh the feed to sync.";
+          } else if (response.status === 429) {
+            this.deleteError = "Too many requests. Please wait a moment and try again.";
+          } else {
+            this.deleteError = `Failed to delete transaction (${response.status})`;
+          }
+          this.pendingDeleteTx = null;
+          return;
+        }
+
+        this.pendingDeleteTx = null;
+        this.transactions = this.transactions.filter((tx) => tx.id !== target.id);
+        this.totalCount = Math.max(0, this.totalCount - 1);
+        try {
+          localStorage.removeItem(ACTIVITY_CACHE_KEY);
+        } catch {
+          /* Storage unavailable. */
+        }
+
+        await this.loadInitial(true);
+      } catch (err) {
+        this.deleteError =
+          err instanceof Error ? err.message : "Network error deleting transaction";
+        this.pendingDeleteTx = null;
+      } finally {
+        this.deleting = false;
+      }
+    },
+
+    async fetchTransactions(reset: boolean, preserveOnError = false): Promise<void> {
       const requestId = ++this.requestSequence;
       if (reset) {
         this.offset = 0;
         this.loading = true;
         this.error = null;
+        if (!preserveOnError) {
+          this.deleteError = null;
+        }
       } else {
         this.loadingMore = true;
       }
@@ -268,7 +377,7 @@ export function activityView() {
               /* Storage unavailable. */
             }
           }
-          if (reset) {
+          if (reset && !preserveOnError) {
             this.monthSummary = null;
             this.transactions = [];
             this.totalCount = 0;
@@ -324,7 +433,7 @@ export function activityView() {
         if (requestId !== this.requestSequence) {
           return;
         }
-        if (!responseReceived && reset && requestToken) {
+        if (!responseReceived && reset && requestToken && !preserveOnError) {
           try {
             const owner = await cacheOwner(requestToken);
             const cached = JSON.parse(
@@ -351,7 +460,7 @@ export function activityView() {
         }
         this.showingCached = false;
         this.error = err instanceof Error ? err.message : "Network error loading transactions";
-        if (reset) {
+        if (reset && !preserveOnError) {
           this.monthSummary = null;
           this.transactions = [];
           this.totalCount = 0;
