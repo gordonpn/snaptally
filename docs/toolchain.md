@@ -7,7 +7,7 @@ separately if you want to use the Justfile recipes.
 
 ## First checkout
 
-Review `.mise.toml` before trusting it. From the repository root:
+Review [`.mise.toml`](../.mise.toml) and [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) before trusting or installing. From the repository root:
 
 ```bash
 mise trust
@@ -15,6 +15,11 @@ mise install
 mise exec -- bash scripts/verify-toolchain.sh
 mise exec -- pnpm install --frozen-lockfile
 ```
+
+`pnpm install --frozen-lockfile` uses [`pnpm-workspace.yaml`](../pnpm-workspace.yaml),
+where `allowBuilds` permits dependency build scripts only for `esbuild` and
+`workerd`. Do not add other packages to that allowlist unless their build
+scripts have been reviewed.
 
 `just toolchain-install` runs `mise install`; `just toolchain-verify` checks the
 installed executable versions and repository declarations. `just toolchain-parity`
@@ -34,8 +39,9 @@ machine-specific PATH or environment values are required in the repository.
   Workflows must reuse that setup action rather than add separate tool versions.
 - Node stays on the Node 22 major used by the shared setup action. Its exact patch
   must satisfy `package.json` engines (at least 22.18.0).
-- pnpm stays on the CI major 10 and consumes lockfile format 9.0. Lockfile format
-  numbers are not pnpm release numbers.
+- pnpm stays on the pnpm 12 major used by the shared setup action (`.mise.toml`
+  pins the exact workstation patch) and consumes lockfile format 9.0. Lockfile
+  format numbers are not pnpm release numbers.
 - Biome must exactly match `@biomejs/biome` in `package.json` and `pnpm-lock.yaml`.
   Package scripts resolve the dependency installed in `node_modules`; the standalone
   mise executable uses the same version.

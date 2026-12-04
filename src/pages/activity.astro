@@ -1,5 +1,12 @@
 ---
-import { IconArrowLeft, IconReceipt2, IconRefresh, IconSearch, IconX } from "@tabler/icons-astro";
+import {
+  IconArrowLeft,
+  IconReceipt2,
+  IconRefresh,
+  IconSearch,
+  IconTrash,
+  IconX,
+} from "@tabler/icons-astro";
 import Layout from "../layouts/Layout.astro";
 ---
 
@@ -153,6 +160,20 @@ import Layout from "../layouts/Layout.astro";
       </div>
     </template>
 
+    <!-- Delete Error Banner -->
+    <template x-if="deleteError">
+      <div class="flex-none rounded-xl neu-inset border-l-4 border-error p-3 my-2 text-xs text-neu-text flex items-center justify-between gap-2" role="alert">
+        <span class="flex-1" x-text="deleteError"></span>
+        <button
+          type="button"
+          class="text-xs font-bold text-primary underline min-h-[44px] min-w-[44px] flex items-center justify-center"
+          @click="dismissDeleteError()"
+        >
+          Dismiss
+        </button>
+      </div>
+    </template>
+
     <!-- Scrollable Feed -->
     <section class="overflow-y-auto no-scrollbar flex-1 space-y-4 pb-6">
       <template x-if="loading && transactions.length === 0">
@@ -181,8 +202,8 @@ import Layout from "../layouts/Layout.astro";
           <!-- Transaction Items in Group -->
           <div class="space-y-2">
             <template x-for="tx in group.transactions" :key="tx.id">
-              <div class="p-3 rounded-xl neu-flat flex items-center justify-between">
-                <div class="min-w-0 pr-3">
+              <div class="p-3 rounded-xl neu-flat flex items-center justify-between gap-2">
+                <div class="min-w-0 pr-1">
                   <div class="font-semibold text-sm text-neu-text flex items-center gap-1.5 min-w-0">
                     <span class="truncate" x-text="tx.merchant"></span>
                     <template x-if="Number(tx.gross_amount) < 0">
@@ -207,18 +228,29 @@ import Layout from "../layouts/Layout.astro";
                     </template>
                   </div>
                 </div>
-                <div class="text-right whitespace-nowrap">
-                  <div
-                    class="font-mono font-bold text-sm"
-                    :class="Number(tx.net_spend) < 0 ? 'text-secondary' : tx.parent_bucket === 'Income' ? 'text-success' : 'text-neu-text'"
-                  >
-                    <span x-text="formatActivityAmount(tx)"></span>
-                  </div>
-                  <template x-if="Number(tx.reimbursement) > 0">
-                    <div class="text-[11px] font-mono text-neu-text-muted">
-                      Gross: <span x-text="formatActivityGross(tx)"></span>
+                <div class="flex items-center gap-2 shrink-0">
+                  <div class="text-right whitespace-nowrap">
+                    <div
+                      class="font-mono font-bold text-sm"
+                      :class="amountColorClass(tx)"
+                    >
+                      <span x-text="formatActivityAmount(tx)"></span>
                     </div>
-                  </template>
+                    <template x-if="Number(tx.reimbursement) > 0">
+                      <div class="text-[11px] font-mono text-neu-text-muted">
+                        Gross: <span x-text="formatActivityGross(tx)"></span>
+                      </div>
+                    </template>
+                  </div>
+                  <button
+                    type="button"
+                    class="w-11 h-11 rounded-full neu-raised-sm neu-pressed flex items-center justify-center text-neu-text-muted hover:text-error transition-colors min-h-[44px] min-w-[44px] disabled:opacity-40"
+                    :aria-label="`Delete ${tx.merchant} transaction`"
+                    :disabled="showingCached || deleting"
+                    @click="openDeleteConfirm(tx)"
+                  >
+                    <IconTrash class="w-4 h-4" />
+                  </button>
                 </div>
               </div>
             </template>
@@ -241,5 +273,72 @@ import Layout from "../layouts/Layout.astro";
         </div>
       </template>
     </section>
+
+    <!-- Delete Confirmation Modal -->
+    <dialog
+      class="modal"
+      aria-labelledby="delete-dialog-title"
+      aria-describedby="delete-dialog-description"
+      x-effect="pendingDeleteTx ? (!$el.open && $el.showModal()) : ($el.open && $el.close())"
+      @cancel.prevent="cancelDelete()"
+      @close="cancelDelete()"
+    >
+      <template x-if="pendingDeleteTx">
+        <div class="modal-box p-5 max-w-sm rounded-2xl neu-raised space-y-4">
+          <div class="flex items-center justify-between pb-2 border-b border-base-content/10">
+            <h3 id="delete-dialog-title" class="font-bold text-lg text-neu-text">Delete Transaction?</h3>
+            <button
+              type="button"
+              class="neu-raised-sm rounded-full min-h-[44px] min-w-[44px] flex items-center justify-center text-neu-text disabled:opacity-50"
+              @click="cancelDelete()"
+              :disabled="deleting"
+              aria-label="Close delete confirmation"
+            >
+              <IconX class="w-5 h-5" />
+            </button>
+          </div>
+
+          <p id="delete-dialog-description" class="text-xs text-neu-text-muted">
+            This permanently deletes the transaction from your Activity Log.
+          </p>
+
+          <div class="neu-inset rounded-xl p-3 space-y-1.5 text-sm">
+            <div class="flex items-start justify-between gap-2">
+              <span class="font-semibold text-neu-text break-words min-w-0" x-text="pendingDeleteTx.merchant"></span>
+              <span
+                class="font-mono font-bold whitespace-nowrap"
+                :class="amountColorClass(pendingDeleteTx)"
+                x-text="formatActivityAmount(pendingDeleteTx)"
+              ></span>
+            </div>
+            <div class="text-xs text-neu-text-muted flex items-center justify-between gap-2">
+              <span x-text="`${pendingDeleteTx.subcategory} \u2022 ${pendingDeleteTx.card}`"></span>
+              <span class="font-mono whitespace-nowrap" x-text="pendingDeleteTx.date"></span>
+            </div>
+          </div>
+
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="neu-raised-sm flex-1 rounded-xl min-h-[44px] text-sm font-semibold text-neu-text disabled:opacity-50"
+              @click="cancelDelete()"
+              :disabled="deleting"
+              autofocus
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="neu-convex flex-1 rounded-xl min-h-[44px] text-sm font-bold text-error flex items-center justify-center gap-2 disabled:opacity-50"
+              @click="confirmDelete()"
+              :disabled="deleting"
+            >
+              <span x-show="deleting" class="loading loading-spinner loading-xs"></span>
+              <span x-text="deleting ? 'Deleting...' : 'Delete'">Delete</span>
+            </button>
+          </div>
+        </div>
+      </template>
+    </dialog>
   </div>
 </Layout>

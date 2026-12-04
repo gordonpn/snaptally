@@ -446,6 +446,7 @@ describe("Currency selection and display", () => {
     assert.match(activityContent, /x-text="tx\.currency"/);
     assert.match(activityContent, /formatActivityAmount\(tx\)/);
     assert.match(activityContent, /formatActivityGross\(tx\)/);
+    assert.match(activityContent, /formatActivityAmount\(pendingDeleteTx\)/);
   });
 });
 

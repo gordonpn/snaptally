@@ -437,6 +437,28 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
     });
   }
 
+  const deleteMatch = url.pathname.match(/^\/api\/transactions\/([^/]+)\/?$/);
+  if (deleteMatch && method === "DELETE") {
+    let rawId = deleteMatch[1];
+    try {
+      rawId = decodeURIComponent(rawId);
+    } catch {
+      return Response.json({ error: "Invalid transaction id" }, { status: 400 });
+    }
+    const id = rawId.trim();
+    if (!id || rawId.length > 128) {
+      return Response.json({ error: "Invalid transaction id" }, { status: 400 });
+    }
+
+    const transactions = loadPreviewTransactions();
+    const next = transactions.filter((tx) => tx.id !== id);
+    if (next.length === transactions.length) {
+      return Response.json({ error: "Transaction not found" }, { status: 404 });
+    }
+    savePreviewTransactions(next);
+    return Response.json({ ok: true, id }, { status: 200 });
+  }
+
   return Response.json({ error: "Not found" }, { status: 404 });
 }
 
@@ -463,7 +485,9 @@ export function installPreviewFetchMock(): void {
     const parsed = new URL(rawUrl, window.location.origin);
     if (
       parsed.origin === window.location.origin &&
-      (parsed.pathname === "/api/transactions" || parsed.pathname === "/api/merchants")
+      (parsed.pathname === "/api/transactions" ||
+        /^\/api\/transactions\/[^/]+\/?$/.test(parsed.pathname) ||
+        parsed.pathname === "/api/merchants")
     ) {
       const mergedInit: RequestInit | undefined =
         input instanceof Request && !init

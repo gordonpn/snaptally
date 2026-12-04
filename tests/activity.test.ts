@@ -563,4 +563,232 @@ describe("activityView", () => {
     assert.match(view.formatTime("2026-10-29T14:30:00Z"), /\d{1,2}:\d{2}\s*(?:AM|PM)/i);
     assert.strictEqual(view.formatTime(undefined), "");
   });
+
+  it("formats row and dialog amounts in the stored currency", () => {
+    const view = activityView();
+    assert.strictEqual(
+      view.formatActivityAmount(createSampleTx({ net_spend: 12.5, currency: "USD" })),
+      "$12.50",
+    );
+    assert.strictEqual(
+      view.formatActivityAmount(createSampleTx({ net_spend: 12.5, currency: "CAD" })),
+      "CAD $12.50",
+    );
+    assert.strictEqual(
+      view.formatActivityAmount(createSampleTx({ net_spend: -12.5, currency: "CAD" })),
+      "CAD -$12.50",
+    );
+    assert.strictEqual(
+      view.formatActivityAmount(
+        createSampleTx({ net_spend: 500, parent_bucket: "Income", currency: "USD" }),
+      ),
+      "+$500.00",
+    );
+    assert.strictEqual(
+      view.formatActivityAmount(createSampleTx({ net_spend: 80, currency: "HKD" })),
+      "HKD $80.00",
+    );
+    assert.strictEqual(
+      view.formatActivityAmount(createSampleTx({ net_spend: 355, currency: "TWD" })),
+      "TWD 355",
+    );
+    assert.strictEqual(
+      view.formatActivityAmount(createSampleTx({ net_spend: -50000, currency: "VND" })),
+      "VND -50000",
+    );
+    assert.strictEqual(
+      view.formatActivityGross(createSampleTx({ gross_amount: 355, currency: "TWD" })),
+      "TWD 355",
+    );
+    assert.strictEqual(view.amountColorClass(createSampleTx({ net_spend: -5 })), "text-secondary");
+    assert.strictEqual(
+      view.amountColorClass(createSampleTx({ net_spend: 100, parent_bucket: "Income" })),
+      "text-success",
+    );
+    assert.strictEqual(view.amountColorClass(createSampleTx({ net_spend: 10 })), "text-neu-text");
+  });
+
+  it("opens, cancels, and guards delete confirmation state", async () => {
+    const view = activityView();
+    const tx = createSampleTx({ id: "tx-guard" });
+
+    view.showingCached = true;
+    view.openDeleteConfirm(tx);
+    assert.strictEqual(view.pendingDeleteTx, null);
+
+    view.showingCached = false;
+    view.deleteError = "previous error";
+    view.openDeleteConfirm(tx);
+    assert.deepEqual(view.pendingDeleteTx, tx);
+    assert.strictEqual(view.deleteError, null);
+
+    view.deleting = true;
+    view.cancelDelete();
+    assert.deepEqual(view.pendingDeleteTx, tx);
+
+    view.deleting = false;
+    view.cancelDelete();
+    assert.strictEqual(view.pendingDeleteTx, null);
+
+    view.deleteError = "dismiss me";
+    view.dismissDeleteError();
+    assert.strictEqual(view.deleteError, null);
+
+    await view.confirmDelete();
+    assert.strictEqual(view.deleting, false);
+  });
+
+  it("deletes transaction on 200, invalidates cache, and refreshes preserving active filters", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method: string; auth?: string }> = [];
+    const tx1 = createSampleTx({ id: "tx/special", merchant: "Blue Bottle" });
+    const tx2 = createSampleTx({ id: "tx-2", merchant: "Sweetgreen" });
+
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      calls.push({ url: String(url), method, auth });
+      if (method === "DELETE") {
+        return Response.json({ ok: true, id: "tx/special" }, { status: 200 });
+      }
+      return Response.json({
+        transactions: [tx2],
+        total_count: 1,
+        has_more: false,
+        next_offset: null,
+        month_summary: { month: "2026-10", net_spend: 25.5, total_count: 1 },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const view = activityView();
+      view.token = "secret-token";
+      view.searchQuery = "Bottle";
+      view.selectedBucket = "Guilt-Free";
+      view.transactions = [tx1, tx2];
+      view.totalCount = 2;
+      view.monthSummary = { month: "2026-10", net_spend: 51.0, total_count: 2 };
+      mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ stale: true }));
+
+      view.openDeleteConfirm(tx1);
+      await view.confirmDelete();
+
+      assert.strictEqual(view.pendingDeleteTx, null);
+      assert.strictEqual(view.deleting, false);
+      assert.strictEqual(view.deleteError, null);
+      assert.strictEqual(view.error, null);
+      assert.strictEqual(calls.length, 2);
+      assert.strictEqual(calls[0].method, "DELETE");
+      assert.strictEqual(calls[0].url, "/api/transactions/tx%2Fspecial");
+      assert.strictEqual(calls[0].auth, "Bearer secret-token");
+      assert.strictEqual(calls[1].method, "GET");
+      assert.match(calls[1].url, /search=Bottle/);
+      assert.match(calls[1].url, /bucket=Guilt-Free/);
+      assert.deepEqual(
+        view.transactions.map((t) => t.id),
+        ["tx-2"],
+      );
+      assert.strictEqual(view.totalCount, 1);
+      assert.strictEqual(view.monthSummary?.net_spend, 25.5);
+      const cached = JSON.parse(mockStorage.getItem(ACTIVITY_CACHE_KEY) ?? "null") as {
+        transactions: ActivityTransaction[];
+      };
+      assert.deepEqual(
+        cached.transactions.map((t) => t.id),
+        ["tx-2"],
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps deleted transaction removed and surfaces refresh error if post-delete refresh fails", async () => {
+    const originalFetch = globalThis.fetch;
+    const tx1 = createSampleTx({ id: "tx-1", merchant: "First" });
+    const tx2 = createSampleTx({ id: "tx-2", merchant: "Second" });
+
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "DELETE") {
+        return Response.json({ ok: true, id: "tx-1" }, { status: 200 });
+      }
+      return new Response("Refresh failed", { status: 500 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const view = activityView();
+      view.token = "secret-token";
+      view.transactions = [tx1, tx2];
+      view.totalCount = 2;
+      mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ stale: true }));
+
+      view.openDeleteConfirm(tx1);
+      await view.confirmDelete();
+
+      assert.strictEqual(view.pendingDeleteTx, null);
+      assert.deepEqual(
+        view.transactions.map((t) => t.id),
+        ["tx-2"],
+      );
+      assert.strictEqual(view.totalCount, 1);
+      assert.strictEqual(view.error, "Failed to load activity (500)");
+      assert.strictEqual(view.deleteError, null);
+      assert.strictEqual(mockStorage.getItem(ACTIVITY_CACHE_KEY), null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("retains row and summary on delete errors and clears cache on 401/403", async () => {
+    const originalFetch = globalThis.fetch;
+    const tx = createSampleTx({ id: "tx-retain", merchant: "Retain Cafe" });
+    const summary = { month: "2026-10", net_spend: 25.5, total_count: 1 };
+
+    try {
+      for (const status of [401, 403, 404, 429, 500]) {
+        mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ cached: true }));
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({ error: "Error" }), { status })) as unknown as typeof fetch;
+
+        const view = activityView();
+        view.token = "secret-token";
+        view.transactions = [tx];
+        view.totalCount = 1;
+        view.monthSummary = summary;
+
+        view.openDeleteConfirm(tx);
+        await view.confirmDelete();
+
+        assert.strictEqual(view.pendingDeleteTx, null);
+        assert.strictEqual(view.transactions.length, 1);
+        assert.strictEqual(view.totalCount, 1);
+        assert.deepEqual(view.monthSummary, summary);
+        assert.strictEqual(view.error, null);
+        assert.ok(view.deleteError);
+        if (status === 401 || status === 403) {
+          assert.match(view.deleteError ?? "", /Unauthorized/);
+          assert.strictEqual(mockStorage.getItem(ACTIVITY_CACHE_KEY), null);
+        } else {
+          assert.ok(mockStorage.getItem(ACTIVITY_CACHE_KEY) !== null);
+        }
+      }
+
+      globalThis.fetch = (async () => {
+        throw new Error("Connection reset");
+      }) as unknown as typeof fetch;
+
+      const netView = activityView();
+      netView.transactions = [tx];
+      netView.totalCount = 1;
+      netView.monthSummary = summary;
+      netView.openDeleteConfirm(tx);
+      await netView.confirmDelete();
+
+      assert.strictEqual(netView.deleteError, "Connection reset");
+      assert.strictEqual(netView.transactions.length, 1);
+      assert.strictEqual(netView.totalCount, 1);
+      assert.deepEqual(netView.monthSummary, summary);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
