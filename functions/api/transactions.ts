@@ -5,9 +5,11 @@ import selectMonthSummaryQuery from "../../queries/select_month_summary.sql";
 import selectPaginatedTransactionsQuery from "../../queries/select_paginated_transactions.sql";
 import {
   BUCKET_SUBCATEGORIES,
+  fxProductIsFinite,
   getCurrencyMaxAmount,
   isFxConvertedCurrency,
   isSupportedCurrency,
+  isZeroDecimalCurrency,
   roundHalfAwayFromZero,
   type TransactionCurrency,
   TWO_DECIMAL_API_MAX_AMOUNT,
@@ -232,9 +234,12 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
     typeof gross_amount !== "number" ||
     !Number.isFinite(gross_amount) ||
     gross_amount === 0 ||
+    (isZeroDecimalCurrency(resolvedCurrency) && !Number.isInteger(gross_amount)) ||
     Math.abs(gross_amount) > maxAmount
   ) {
-    logger.warn("Validation failed: gross_amount must be a non-zero finite number");
+    logger.warn(
+      "Validation failed: gross_amount must be a non-zero finite number, and an integer for TWD or VND",
+    );
     return false;
   }
 
@@ -244,10 +249,11 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
     (typeof reimbursement !== "number" ||
       !Number.isFinite(reimbursement) ||
       reimbursement < 0 ||
+      (isZeroDecimalCurrency(resolvedCurrency) && !Number.isInteger(reimbursement)) ||
       reimbursement > maxAmount)
   ) {
     logger.warn(
-      "Validation failed: reimbursement must be a non-negative finite number if provided",
+      "Validation failed: reimbursement must be a non-negative finite number if provided, and an integer for TWD or VND",
     );
     return false;
   }
@@ -264,9 +270,7 @@ export function isValidPayload(body: unknown): body is TransactionPayload {
       );
       return false;
     }
-    const converted = gross_amount * fx_rate;
-    const roundedScale = Math.abs(converted) * 100 * (1 + 1e-12);
-    if (!Number.isFinite(converted) || !Number.isFinite(roundedScale)) {
+    if (!fxProductIsFinite(gross_amount, fx_rate)) {
       logger.warn("Validation failed: fx_rate overflows the converted USD amount");
       return false;
     }

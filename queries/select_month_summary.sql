@@ -7,7 +7,8 @@ SELECT
                 CASE
                     WHEN currency = 'USD' THEN net_spend
                     WHEN currency IN ('TWD', 'HKD', 'VND') AND fx_rate IS NOT NULL
-                        THEN ROUND((net_spend * fx_rate) * (1.0 + 1e-12), 2)
+                        -- One double ULP lifts a binary half-cent tie without crossing a true below-tie value.
+                        THEN ROUND((net_spend * fx_rate) * (1.0 + 2.220446049250313e-16), 2)
                 END
             ),
             0.0

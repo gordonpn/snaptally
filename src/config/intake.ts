@@ -97,6 +97,12 @@ export function getCurrencyKeypadMaxUnits(currency: TransactionCurrency): number
   return CURRENCY_CONFIG[currency].keypadMaxUnits;
 }
 
+/**
+ * One double ULP. It lifts a binary value that landed just below a half-cent tie.
+ * A larger relative nudge, such as 1e-12, also moves values that are truly below the tie.
+ */
+const HALF_AWAY_RELATIVE_ULP = Number.EPSILON;
+
 /** Rounds a finite number half away from zero to the given decimal places without -0. */
 export function roundHalfAwayFromZero(value: number, decimals = 2): number {
   if (!Number.isFinite(value)) {
@@ -104,8 +110,22 @@ export function roundHalfAwayFromZero(value: number, decimals = 2): number {
   }
   const sign = value < 0 ? -1 : 1;
   const factor = 10 ** decimals;
-  const rounded = (sign * Math.round(Math.abs(value) * factor * (1 + 1e-12))) / factor;
+  const rounded =
+    (sign * Math.round(Math.abs(value) * factor * (1 + HALF_AWAY_RELATIVE_ULP))) / factor;
+  if (!Number.isFinite(rounded)) {
+    throw new RangeError("Value must be finite");
+  }
   return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/** Reports whether amount * fxRate stays finite through the same cent-scale used for rounding. */
+export function fxProductIsFinite(amount: number, fxRate: number): boolean {
+  if (!Number.isFinite(amount) || !Number.isFinite(fxRate)) {
+    return false;
+  }
+  const converted = amount * fxRate;
+  const scaled = Math.abs(converted) * 100 * (1 + HALF_AWAY_RELATIVE_ULP);
+  return Number.isFinite(converted) && Number.isFinite(scaled);
 }
 
 /** Converts a native amount to USD using fx_rate, returning null for unconverted or unrated rows. */

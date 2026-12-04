@@ -192,9 +192,15 @@ describe("isValidPayload", () => {
   it("accepts a payload with a valid currency", () => {
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "USD" }), true);
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD" }), true);
-    assert.strictEqual(isValidPayload({ ...validPayload, currency: "TWD" }), true);
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "TWD", gross_amount: 350, reimbursement: 0 }),
+      true,
+    );
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "HKD" }), true);
-    assert.strictEqual(isValidPayload({ ...validPayload, currency: "VND" }), true);
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "VND", gross_amount: 50_000, reimbursement: 0 }),
+      true,
+    );
   });
 
   it("enforces per-currency caps and fx_rate rules", () => {
@@ -203,6 +209,7 @@ describe("isValidPayload", () => {
         ...validPayload,
         currency: "VND",
         gross_amount: 50_000_000,
+        reimbursement: 0,
         fx_rate: 0.00004,
       }),
       true,
@@ -212,9 +219,38 @@ describe("isValidPayload", () => {
         ...validPayload,
         currency: "TWD",
         gross_amount: 100_000_000,
+        reimbursement: 0,
         fx_rate: null,
       }),
       true,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "TWD",
+        gross_amount: 350.4,
+        reimbursement: 0,
+      }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "VND",
+        gross_amount: 50000,
+        reimbursement: 1.5,
+      }),
+      false,
+    );
+    assert.strictEqual(
+      isValidPayload({
+        ...validPayload,
+        currency: "HKD",
+        gross_amount: 0.01,
+        reimbursement: 0,
+        fx_rate: Number.MAX_VALUE,
+      }),
+      false,
     );
     assert.strictEqual(
       isValidPayload({ ...validPayload, currency: "VND", gross_amount: 100_000_001 }),

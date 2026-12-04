@@ -13,7 +13,12 @@ import {
 } from "../functions/api/transactions.ts";
 import insertTransactionQuery from "../queries/insert_transaction.sql";
 import selectMonthSummaryQuery from "../queries/select_month_summary.sql";
-import { convertToUsd, formatStoredAmount, roundHalfAwayFromZero } from "../src/config/intake.ts";
+import {
+  convertToUsd,
+  formatStoredAmount,
+  fxProductIsFinite,
+  roundHalfAwayFromZero,
+} from "../src/config/intake.ts";
 import { createTestDatabase } from "./helpers/db.ts";
 
 const TEST_TOKEN = "fx-test-token";
@@ -70,7 +75,10 @@ describe("FX conversion and half-away-from-zero rounding", () => {
     assert.strictEqual(roundHalfAwayFromZero(-12.345, 2), -12.35);
     assert.strictEqual(roundHalfAwayFromZero(-0.0001, 2), 0);
     assert.strictEqual(Object.is(roundHalfAwayFromZero(-0.0001, 2), -0), false);
+    assert.strictEqual(roundHalfAwayFromZero(3_100_000.004999, 2), 3_100_000);
+    assert.strictEqual(roundHalfAwayFromZero(-3_100_000.004999, 2), -3_100_000);
     assert.throws(() => roundHalfAwayFromZero(Number.NaN, 2), RangeError);
+    assert.throws(() => roundHalfAwayFromZero(0.01 * Number.MAX_VALUE, 2), RangeError);
   });
 
   it("converts TWD, HKD, and VND only when positive finite fx_rate is present and never converts CAD", () => {
@@ -79,6 +87,10 @@ describe("FX conversion and half-away-from-zero rounding", () => {
     assert.strictEqual(convertToUsd(-50_000, "VND", 0.0000395), -1.98);
     assert.strictEqual(convertToUsd(88.5, "HKD", 0.1285), 11.37);
     assert.strictEqual(convertToUsd(100_000_000, "VND", 0.0000395), 3950);
+    assert.strictEqual(convertToUsd(100_000_000, "TWD", 0.03100000004999), 3_100_000);
+    assert.strictEqual(fxProductIsFinite(0.01, Number.MAX_VALUE), false);
+    assert.strictEqual(fxProductIsFinite(Number.NaN, 1), false);
+    assert.strictEqual(fxProductIsFinite(1, Number.NaN), false);
 
     // USD passes through rounded; CAD is never converted; unrated foreign cash returns null
     assert.strictEqual(convertToUsd(19.99, "USD", null), 19.99);
@@ -294,6 +306,30 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
         month_count: number;
       };
       assert.deepStrictEqual({ ...janSummary }, { month_net_spend: 0, month_count: 0 });
+
+      const boundaryRes = await handlePost(
+        postRequest({
+          id: "tx-boundary",
+          date: "2026-11-02",
+          card: "Cash",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Dining",
+          merchant: "Boundary",
+          gross_amount: 100_000_000,
+          currency: "TWD",
+          fx_rate: 0.03100000004999,
+        }),
+        db,
+        insertTransactionQuery,
+        TEST_TOKEN,
+      );
+      assert.strictEqual(boundaryRes.status, 201);
+      const boundarySummary = sqlite.prepare(selectMonthSummaryQuery).get("2026-11") as {
+        month_net_spend: number;
+        month_count: number;
+      };
+      assert.strictEqual(boundarySummary.month_net_spend, 3_100_000);
+      assert.strictEqual(boundarySummary.month_count, 1);
     } finally {
       sqlite.close();
     }

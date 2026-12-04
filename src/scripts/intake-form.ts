@@ -4,6 +4,7 @@ import {
   DEFAULT_FREQUENT_MERCHANTS,
   FX_CONVERTED_CURRENCIES,
   type FxCurrency,
+  fxProductIsFinite,
   getCurrencyKeypadMaxUnits,
   isFxConvertedCurrency,
   isSupportedCurrency,
@@ -393,7 +394,9 @@ export function intakeForm() {
         return false;
       }
       const parsed = Number(trimmed);
-      return !Number.isFinite(parsed) || parsed <= 0;
+      return (
+        !Number.isFinite(parsed) || parsed <= 0 || !fxProductIsFinite(this.grossAmount, parsed)
+      );
     },
 
     get formattedAmount(): string {
@@ -421,6 +424,9 @@ export function intakeForm() {
     },
 
     get usdEquivalent(): number | null {
+      if (this.hasInvalidFxRateInput) {
+        return null;
+      }
       return convertToUsd(this.grossAmount, this.currency, this.fxRate);
     },
 

@@ -3520,6 +3520,12 @@ describe("Native Travel Currencies & FX Rate Intake (Issue #215)", () => {
     assert.strictEqual(form.isError, true);
     assert.strictEqual(form.statusMessage, "Please enter a valid positive FX rate or leave blank");
 
+    form.updateFxRate("1e308");
+    assert.strictEqual(form.hasInvalidFxRateInput, true);
+    assert.strictEqual(form.formattedUsdEquivalent, "");
+    const overflowBlocked = await form.submitTransaction();
+    assert.strictEqual(overflowBlocked, false);
+
     form.updateFxRate("");
     assert.strictEqual(form.hasInvalidFxRateInput, false);
     assert.strictEqual(form.statusMessage, "");
