@@ -102,8 +102,8 @@ Cloudflare Pages Functions provide the serverless backend using direct file-base
 - **Native D1 Binding**: The database is bound directly to the Pages Function context (`env.DB`), allowing parameterized SQL execution without external network database drivers.
 - **Authentication**: Ingress is guarded by a timing-safe bearer token check (`functions/api/auth.ts`). The client stores a pre-shared token in local storage and sends it via the `Authorization: Bearer <TOKEN>` header.
 - **Shipped Endpoints**:
-  - `POST /api/transactions` (`functions/api/transactions.ts`): Ingestion endpoint validating and persisting transaction records (`gross_amount`, `reimbursement`, `currency` in `USD`, `CAD`, `TWD`, `HKD`, or `VND`, canonical `parent_bucket` and `subcategory`) with bounded canonical merchant resolution (`queries/insert_transaction.sql`, `queries/select_distinct_merchants.sql`).
-  - `GET /api/transactions` (`functions/api/transactions.ts`): Returns `{ transactions, total_count, has_more, next_offset, month_summary }` ordered by date and creation time descending (`queries/select_paginated_transactions.sql`, `queries/count_transactions.sql`, `queries/select_month_summary.sql`), supporting `limit` (default 20, max 100), `offset` (default 0), `search`, and `bucket` for the transaction feed. The `month` parameter (`YYYY-MM`, defaulting to the current UTC month when absent or invalid) selects only `month_summary`, which aggregates non-Income USD rows, plus TWD, HKD, and VND rows only when `fx_rate` is present, independently of the feed filters. CAD and unrated foreign rows are excluded.
+  - `POST /api/transactions` (`functions/api/transactions.ts`): Ingestion endpoint validating and persisting transaction records (`gross_amount`, `reimbursement`, `currency` in `USD`, `CAD`, `TWD`, `HKD`, or `VND`, optional `fx_rate` as USD per 1 native unit for `TWD`, `HKD`, and `VND`, canonical `parent_bucket` and `subcategory`) with bounded canonical merchant resolution (`queries/insert_transaction.sql`, `queries/select_distinct_merchants.sql`). Omitting `fx_rate` stores null, and the analysis queries then exclude that foreign row. A rate on `USD` or `CAD` is rejected.
+  - `GET /api/transactions` (`functions/api/transactions.ts`): Returns `{ transactions, total_count, has_more, next_offset, month_summary }` ordered by date and creation time descending (`queries/select_paginated_transactions.sql`, `queries/count_transactions.sql`, `queries/select_month_summary.sql`), supporting `limit` (default 20, max 100), `offset` (default 0), `search`, and `bucket` for the transaction feed. The `month` parameter (`YYYY-MM`, defaulting to the current UTC month when absent or invalid) selects only `month_summary`, which aggregates non-Income rows independently of the feed filters: USD as entered, and TWD, HKD, and VND only when `fx_rate` is present. CAD and unrated foreign rows are excluded. Income is excluded for every currency.
   - `DELETE /api/transactions/:id` (`functions/api/transactions/[id].ts`): Authenticated single-transaction deletion endpoint validating the path `id` (non-empty trimmed string up to 128 characters) and executing parameterized deletion (`queries/delete_transaction.sql`), returning `200 { ok: true, id }` when deleted or `404` when absent.
   - `GET /api/merchants` (`functions/api/merchants.ts`): Returns `{ merchants: string[] }` ordered by occurrence count descending and recency (`queries/select_frequent_merchants.sql`), with configurable `limit` (default 50, max 200) for autocomplete and frequent merchant quick chips.
   - [`GET /api/analysis/monthly`](../functions/api/analysis/monthly.ts): Four-bucket monthly net spend, budget targets, variance, utilization, and Guilt-Free pacing.
@@ -134,7 +134,14 @@ CREATE TABLE IF NOT EXISTS transactions (
     reimbursement REAL DEFAULT 0.0,
     net_spend REAL GENERATED ALWAYS AS (gross_amount - COALESCE(reimbursement, 0.0)) STORED,
     currency TEXT NOT NULL DEFAULT 'USD',
-    fx_rate REAL,
+    fx_rate REAL CHECK (
+        fx_rate IS NULL
+        OR (
+            typeof(fx_rate) IN ('integer', 'real')
+            AND fx_rate > 0.0
+            AND fx_rate <= 1.7976931348623157e308
+        )
+    ),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -144,7 +151,7 @@ CREATE INDEX IF NOT EXISTS idx_transactions_merchant ON transactions(merchant);
 
 Migration `0002_multi_tenant_schema.sql` retains the legacy `users`, `user_tokens`, and defaulted `transactions.user_id` schema; current handlers authenticate a single shared bearer token and do not implement per-user isolation. Multi-user product scope remains retired.
 
-Additional migrations in `migrations/` add `currency` to `transactions` (`0005_add_currency_to_transactions.sql`), define `monthly_budgets` (`0006_monthly_budgets_schema.sql`) for USD category targets, add `api_rate_limits` (`0007_api_rate_limits.sql`) for fixed-window request counters, and add nullable `fx_rate` (`0008_add_fx_rate_to_transactions.sql`) as USD per 1 native unit. USD and CAD rows store a null rate.
+Additional migrations in `migrations/` add `currency` to `transactions` (`0005_add_currency_to_transactions.sql`), define `monthly_budgets` (`0006_monthly_budgets_schema.sql`) for USD category targets, add `api_rate_limits` (`0007_api_rate_limits.sql`) for fixed-window request counters, and add nullable `fx_rate` (`0008_add_fx_rate_to_transactions.sql`) as USD per 1 native unit. Triggers `validate_fx_rate_currency_insert` and `validate_fx_rate_currency_update` abort a USD or CAD row that carries an `fx_rate`.
 
 ### Net Spend Calculation
 
