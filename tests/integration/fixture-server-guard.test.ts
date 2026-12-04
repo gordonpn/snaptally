@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -452,17 +453,28 @@ async function runSyntheticRole(role: string): Promise<void> {
 }
 
 function registerTests(): void {
-  test("localFixtures reset refuses while a real wrangler pages dev server is active and succeeds after stop", {
+  test("seeded Pages serves merchants and guards fixtures from reset while running", {
     timeout: 150_000,
   }, async () => {
     await ensureDistBuild();
 
     const tempRoot = await mkdtemp(join(tmpdir(), "snaptally-fixture-guard-"));
+    const token = randomUUID();
     let server: ChildProcess | undefined;
     try {
-      for (const entry of ["node_modules", "migrations", "seeds", "wrangler.jsonc", "dist"]) {
+      for (const entry of [
+        "node_modules",
+        "migrations",
+        "queries",
+        "seeds",
+        "src",
+        "wrangler.jsonc",
+        "dist",
+      ]) {
         await symlink(resolve(repoRoot, entry), resolve(tempRoot, entry));
       }
+      // Wrangler's Pages route discovery requires a real functions directory.
+      await cp(resolve(repoRoot, "functions"), resolve(tempRoot, "functions"), { recursive: true });
 
       localFixtures(["seed"], tempRoot);
 
@@ -476,7 +488,19 @@ function registerTests(): void {
       try {
         server = spawn(
           resolve(tempRoot, "node_modules/.bin/wrangler"),
-          ["pages", "dev", "./dist", "--ip", "127.0.0.1", "--port", "0", "--persist-to", stateDir],
+          [
+            "pages",
+            "dev",
+            "./dist",
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--persist-to",
+            stateDir,
+            "--binding",
+            `API_BEARER_TOKEN=${token}`,
+          ],
           {
             cwd: tempRoot,
             detached: true,
@@ -490,15 +514,25 @@ function registerTests(): void {
         });
         for (const stream of [server.stdout, server.stderr]) {
           stream?.on("data", (chunk) => {
-            output = (output + String(chunk)).slice(-20_000);
+            output = (output + String(chunk)).replaceAll(token, "[test token]").slice(-20_000);
           });
         }
 
-        await waitForServerReady(
+        const baseURL = await waitForServerReady(
           server,
           () => output,
           () => spawnError,
         );
+
+        const merchants = await fetch(new URL("/api/merchants?limit=3", baseURL), {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        assert.equal(merchants.status, 200);
+        assert.match(merchants.headers.get("content-type") ?? "", /application\/json/);
+        assert.deepEqual(await merchants.json(), {
+          merchants: ["Trader Joe's", "George Howell", "Whole Foods"],
+        });
 
         assert.throws(
           () => localFixtures(["reset"], tempRoot),
