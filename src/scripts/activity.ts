@@ -346,7 +346,7 @@ export function activityView() {
       const month = formatCalendarDate(this.now(), this.calendarTimeZone).slice(0, 7);
       const requestId = ++this.requestSequence;
       if (reset) {
-        this.offset = 0;
+        if (!preserveOnError) this.offset = 0;
         this.loading = true;
         this.error = null;
         if (!preserveOnError) {
@@ -358,7 +358,7 @@ export function activityView() {
 
       const params = new URLSearchParams();
       params.set("limit", String(this.limit));
-      params.set("offset", String(this.offset));
+      params.set("offset", reset ? "0" : String(this.offset));
       params.set("month", month);
 
       const trimmedSearch = this.searchQuery.trim();
@@ -408,6 +408,7 @@ export function activityView() {
           }
           if (reset && (!preserveOnError || response.status === 401 || response.status === 403)) {
             this.showingCached = false;
+            this.offset = 0;
             this.monthSummary = null;
             this.transactions = [];
             this.totalCount = 0;

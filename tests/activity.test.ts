@@ -168,7 +168,12 @@ describe("activityView", () => {
     globalThis.fetch = async () => {
       calls += 1;
       if (calls === 2) throw offline;
-      return Response.json({ transactions: [transaction], total_count: 1 });
+      return Response.json({
+        transactions: [transaction],
+        total_count: 2,
+        has_more: true,
+        next_offset: 1,
+      });
     };
 
     try {
@@ -176,6 +181,8 @@ describe("activityView", () => {
       now = new Date("2026-03-01T00:05:00Z");
       await view.refreshMonthOnResume();
       assert.deepEqual(view.transactions, [transaction]);
+      assert.equal(view.offset, 1);
+      assert.equal(view.hasMore, true);
       assert.equal(view.error, offline.message);
       await view.refreshMonthOnResume();
       assert.equal(calls, 3);
