@@ -131,8 +131,16 @@ describe("activityView", () => {
         const view = activityView();
         view.token = "zone-token";
         view.calendarTimeZone = zone;
-        view.now = () => instant;
+        let now = new Date("2026-02-28T15:30:00Z");
+        view.now = () => now;
+        fetchedUrl = "";
         await view.fetchTransactions(true);
+        assert.match(fetchedUrl, /month=2026-02/);
+        fetchedUrl = "";
+        await view.refreshMonthOnResume();
+        assert.equal(fetchedUrl, "");
+        now = instant;
+        await view.refreshMonthOnResume();
         assert.match(fetchedUrl, /month=2026-03/);
       }
 
@@ -140,6 +148,7 @@ describe("activityView", () => {
       utcView.token = "zone-token";
       utcView.calendarTimeZone = "UTC";
       utcView.now = () => instant;
+      fetchedUrl = "";
       await utcView.fetchTransactions(true);
       assert.match(fetchedUrl, /month=2026-02/);
     } finally {

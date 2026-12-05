@@ -1658,7 +1658,7 @@ describe("intakeForm Secondary Date Selection & Reset (Scenario 6)", () => {
       form.now = () => new Date(2026, 1, 28, 23, 50, 0);
       form.resetDateToToday();
       form.setDate(getTodayDate(form.now()));
-      form.now = () => new Date("2026-02-28T17:30:00Z");
+      form.now = () => new Date(2026, 2, 1, 0, 5, 0);
       form.refreshUneditedDate();
       assert.strictEqual(form.date, "2026-02-28");
 
@@ -1683,7 +1683,7 @@ describe("intakeForm Secondary Date Selection & Reset (Scenario 6)", () => {
       }) as typeof fetch;
 
       const reloaded = intakeForm();
-      reloaded.now = () => new Date("2026-02-28T17:30:00Z");
+      reloaded.now = () => new Date(2026, 2, 1, 0, 5, 0);
       reloaded.refreshUneditedDate();
       await reloaded.syncPendingOutbox(true);
       assert.strictEqual(posted, selected);

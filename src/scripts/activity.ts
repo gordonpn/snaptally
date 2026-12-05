@@ -92,6 +92,7 @@ function validCache(value: ActivityCache): boolean {
  * Creates state and actions for the fullscreen activity log view.
  */
 export function activityView() {
+  let lastRequestedMonth: string | undefined;
   let activeDelete: {
     readonly controller: AbortController;
     readonly timer: ReturnType<typeof setTimeout>;
@@ -179,6 +180,13 @@ export function activityView() {
 
     loadInitial(preserveOnError = false): Promise<void> {
       return this.fetchTransactions(true, preserveOnError);
+    },
+
+    async refreshMonthOnResume(): Promise<void> {
+      const month = formatCalendarDate(this.now(), this.calendarTimeZone).slice(0, 7);
+      if (month !== lastRequestedMonth) {
+        await this.loadInitial();
+      }
     },
 
     loadMore(): void {
@@ -335,7 +343,8 @@ export function activityView() {
     },
 
     async fetchTransactions(reset: boolean, preserveOnError = false): Promise<void> {
-      const calendarDate = formatCalendarDate(this.now(), this.calendarTimeZone);
+      const month = formatCalendarDate(this.now(), this.calendarTimeZone).slice(0, 7);
+      lastRequestedMonth = month;
       const requestId = ++this.requestSequence;
       if (reset) {
         this.offset = 0;
@@ -351,7 +360,7 @@ export function activityView() {
       const params = new URLSearchParams();
       params.set("limit", String(this.limit));
       params.set("offset", String(this.offset));
-      params.set("month", calendarDate.slice(0, 7));
+      params.set("month", month);
 
       const trimmedSearch = this.searchQuery.trim();
       if (trimmedSearch.length > 0) {
