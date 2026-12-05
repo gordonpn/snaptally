@@ -478,6 +478,7 @@ export function activityView() {
               cached.owner === owner &&
               cached.query === cacheQuery.toString()
             ) {
+              lastLoadedMonth = month;
               this.transactions = cached.transactions;
               this.totalCount = cached.totalCount;
               this.monthSummary = cached.monthSummary;

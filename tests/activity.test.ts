@@ -222,6 +222,9 @@ describe("activityView", () => {
       assert.equal(offline.hasMore, false);
       assert.equal(offline.showingCached, true);
       assert.equal(offline.error, null);
+      await offline.refreshMonthOnResume();
+      assert.equal(offline.showingCached, true);
+      assert.equal(offline.error, null);
       globalThis.fetch = async () => Response.json({ transactions: [], total_count: 0 });
       await offline.fetchTransactions(true);
       assert.equal(offline.showingCached, false);
