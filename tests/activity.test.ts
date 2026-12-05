@@ -156,6 +156,35 @@ describe("activityView", () => {
     }
   });
 
+  it("keeps Activity visible after a failed rollover and retries on resume", async () => {
+    const originalFetch = globalThis.fetch;
+    const transaction = createSampleTx();
+    const view = activityView();
+    view.calendarTimeZone = "UTC";
+    let now = new Date("2026-02-28T23:55:00Z");
+    view.now = () => now;
+    let calls = 0;
+    const offline = new Error("Offline");
+    globalThis.fetch = async () => {
+      calls += 1;
+      if (calls === 2) throw offline;
+      return Response.json({ transactions: [transaction], total_count: 1 });
+    };
+
+    try {
+      await view.loadInitial();
+      now = new Date("2026-03-01T00:05:00Z");
+      await view.refreshMonthOnResume();
+      assert.deepEqual(view.transactions, [transaction]);
+      assert.equal(view.error, offline.message);
+      await view.refreshMonthOnResume();
+      assert.equal(calls, 3);
+      assert.equal(view.error, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("restores the matching first page and summary after a network failure", async () => {
     const originalFetch = globalThis.fetch;
     const summary = { month: "2026-11", net_spend: 25.5, total_count: 7 };
