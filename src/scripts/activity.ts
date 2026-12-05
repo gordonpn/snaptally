@@ -1,9 +1,9 @@
 import { formatStoredAmount } from "../config/intake.ts";
 import {
+  formatCalendarDate,
   formatDateHeading,
   formatMonthName,
   formatTransactionTime,
-  getTodayDate,
 } from "../utils/date.ts";
 import { TOKEN_STORAGE_KEY } from "./intake-form.ts";
 
@@ -92,6 +92,7 @@ function validCache(value: ActivityCache): boolean {
  * Creates state and actions for the fullscreen activity log view.
  */
 export function activityView() {
+  let lastLoadedMonth: string | undefined;
   let activeDelete: {
     readonly controller: AbortController;
     readonly timer: ReturnType<typeof setTimeout>;
@@ -116,6 +117,12 @@ export function activityView() {
     monthSummary: null as ActivityMonthSummary | null,
     searchDebounceTimer: null as ReturnType<typeof setTimeout> | null,
     requestSequence: 0,
+    // Tests pin a zone. Production leaves this unset and uses the device calendar.
+    calendarTimeZone: undefined as string | undefined,
+
+    now(): Date {
+      return new Date();
+    },
 
     get hasToken(): boolean {
       return Boolean(this.token && this.token.trim().length > 0);
@@ -173,6 +180,13 @@ export function activityView() {
 
     loadInitial(preserveOnError = false): Promise<void> {
       return this.fetchTransactions(true, preserveOnError);
+    },
+
+    async refreshMonthOnResume(): Promise<void> {
+      const month = formatCalendarDate(this.now(), this.calendarTimeZone).slice(0, 7);
+      if (month !== lastLoadedMonth && !this.loading) {
+        await this.loadInitial(true);
+      }
     },
 
     loadMore(): void {
@@ -329,9 +343,10 @@ export function activityView() {
     },
 
     async fetchTransactions(reset: boolean, preserveOnError = false): Promise<void> {
+      const month = formatCalendarDate(this.now(), this.calendarTimeZone).slice(0, 7);
       const requestId = ++this.requestSequence;
       if (reset) {
-        this.offset = 0;
+        if (!preserveOnError) this.offset = 0;
         this.loading = true;
         this.error = null;
         if (!preserveOnError) {
@@ -343,8 +358,8 @@ export function activityView() {
 
       const params = new URLSearchParams();
       params.set("limit", String(this.limit));
-      params.set("offset", String(this.offset));
-      params.set("month", getTodayDate().slice(0, 7));
+      params.set("offset", reset ? "0" : String(this.offset));
+      params.set("month", month);
 
       const trimmedSearch = this.searchQuery.trim();
       if (trimmedSearch.length > 0) {
@@ -377,8 +392,6 @@ export function activityView() {
         if (requestId !== this.requestSequence || this.token.trim() !== requestToken) {
           return;
         }
-        this.showingCached = false;
-
         if (!response.ok) {
           if (response.status === 401) {
             this.error =
@@ -393,7 +406,9 @@ export function activityView() {
               /* Storage unavailable. */
             }
           }
-          if (reset && !preserveOnError) {
+          if (reset && (!preserveOnError || response.status === 401 || response.status === 403)) {
+            this.showingCached = false;
+            this.offset = 0;
             this.monthSummary = null;
             this.transactions = [];
             this.totalCount = 0;
@@ -408,8 +423,10 @@ export function activityView() {
         }
 
         const incoming = data.transactions ?? [];
+        this.showingCached = false;
 
         if (reset) {
+          lastLoadedMonth = month;
           this.transactions = incoming;
         } else {
           const loadedIds = new Set(this.transactions.map((tx) => tx.id));
@@ -461,6 +478,7 @@ export function activityView() {
               cached.owner === owner &&
               cached.query === cacheQuery.toString()
             ) {
+              lastLoadedMonth = month;
               this.transactions = cached.transactions;
               this.totalCount = cached.totalCount;
               this.monthSummary = cached.monthSummary;
@@ -474,7 +492,9 @@ export function activityView() {
             /* Missing, corrupt, or inaccessible cache. */
           }
         }
-        this.showingCached = false;
+        if (!preserveOnError) {
+          this.showingCached = false;
+        }
         this.error = err instanceof Error ? err.message : "Network error loading transactions";
         if (reset && !preserveOnError) {
           this.monthSummary = null;

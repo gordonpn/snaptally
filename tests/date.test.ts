@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  formatCalendarDate,
   formatDateHeading,
   formatMonthName,
   formatTransactionTime,
@@ -41,6 +42,26 @@ describe("date utils", () => {
     it("formats yesterday date accurately crossing year boundaries", () => {
       const janFirst = new Date(2027, 0, 1); // January 1, 2027
       assert.strictEqual(getYesterdayDate(janFirst), "2026-12-31");
+    });
+  });
+
+  describe("formatCalendarDate", () => {
+    const taipeiSpring = new Date("2026-02-28T17:30:00Z");
+
+    it("uses the named zone when UTC is still the previous day", () => {
+      assert.strictEqual(formatCalendarDate(taipeiSpring, "UTC"), "2026-02-28");
+      assert.strictEqual(formatCalendarDate(taipeiSpring, "Asia/Taipei"), "2026-03-01");
+      assert.strictEqual(formatCalendarDate(taipeiSpring, "Asia/Hong_Kong"), "2026-03-01");
+      assert.strictEqual(formatCalendarDate(taipeiSpring, "Asia/Ho_Chi_Minh"), "2026-03-01");
+    });
+
+    it("uses local calendar parts when no zone is given", () => {
+      const fixed = new Date(2026, 9, 29, 15, 0, 0);
+      assert.strictEqual(formatCalendarDate(fixed), getTodayDate(fixed));
+    });
+
+    it("rejects an invalid instant", () => {
+      assert.throws(() => formatCalendarDate(new Date(Number.NaN), "UTC"), RangeError);
     });
   });
 

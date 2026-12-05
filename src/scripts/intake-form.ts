@@ -325,8 +325,9 @@ export function intakeForm() {
     highlightedMerchantIndex: -1,
     highlightedMerchant: null as string | null,
 
-    // Date state
+    // Date state. An unedited date tracks local today; a selected date stays put.
     date: getTodayDate(),
+    dateEdited: false,
 
     // Token and settings state
     token: "",
@@ -705,11 +706,11 @@ export function intakeForm() {
     },
 
     get isToday(): boolean {
-      return this.date === getTodayDate();
+      return this.date === getTodayDate(this.now());
     },
 
     get isBackfill(): boolean {
-      return this.date !== getTodayDate();
+      return this.date !== getTodayDate(this.now());
     },
 
     // Keypad actions
@@ -1084,15 +1085,28 @@ export function intakeForm() {
     },
 
     // Date actions
+    now(): Date {
+      return new Date();
+    },
+
     setDate(newDate: string): void {
       if (!newDate) {
         return;
       }
       this.date = newDate;
+      this.dateEdited = true;
     },
 
     resetDateToToday(): void {
-      this.date = getTodayDate();
+      this.dateEdited = false;
+      this.date = getTodayDate(this.now());
+    },
+
+    refreshUneditedDate(): void {
+      if (this.dateEdited) {
+        return;
+      }
+      this.date = getTodayDate(this.now());
     },
 
     // Settings actions
@@ -1686,6 +1700,7 @@ export function intakeForm() {
       void this.recheckSyncStatus();
 
       setupSyncListeners((force) => {
+        this.refreshUneditedDate();
         this.syncPendingOutbox(force);
       });
 
@@ -1701,6 +1716,7 @@ export function intakeForm() {
       if (this.loading) {
         return false;
       }
+      this.refreshUneditedDate();
 
       if (this.amountCents <= 0) {
         this.isError = true;

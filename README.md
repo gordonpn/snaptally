@@ -10,6 +10,7 @@ Logging transactions at checkout using full spreadsheet applications or heavy pe
 - Custom merchant, card, and API token fields ask browsers and keyboards to suppress text assistance while retaining local merchant suggestions.
 - Instant submission with an optimistic client-side outbox using IndexedDB.
 - Activity deletion can be cancelled while waiting for a response. If cancelled or timed out, the row stays visible until the feed is refreshed, since the server may already have applied the deletion.
+- Activity refreshes its monthly summary when the page becomes visible in a new device-local month.
 - USD and CAD transaction entry, retained while queued offline and synchronized in the selected currency.
 - Planned monthly Conscious Spending Plan budget analysis, burn-rate pacing, and sinking fund balance tracking.
 - Zero server maintenance and durable persistence on Cloudflare edge infrastructure.

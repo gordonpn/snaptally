@@ -111,6 +111,87 @@ describe("activityView", () => {
     }
   });
 
+  it("requests the local month when UTC is still the previous month", async () => {
+    const originalFetch = globalThis.fetch;
+    const instant = new Date("2026-02-28T17:30:00Z");
+    let fetchedUrl = "";
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      fetchedUrl = String(url);
+      return Response.json({
+        transactions: [],
+        total_count: 0,
+        has_more: false,
+        next_offset: null,
+        month_summary: null,
+      });
+    }) as typeof fetch;
+
+    try {
+      for (const zone of ["Asia/Taipei", "Asia/Hong_Kong", "Asia/Ho_Chi_Minh"]) {
+        const view = activityView();
+        view.token = "zone-token";
+        view.calendarTimeZone = zone;
+        let now = new Date("2026-02-28T15:30:00Z");
+        view.now = () => now;
+        fetchedUrl = "";
+        await view.fetchTransactions(true);
+        assert.match(fetchedUrl, /month=2026-02/);
+        fetchedUrl = "";
+        await view.refreshMonthOnResume();
+        assert.equal(fetchedUrl, "");
+        now = instant;
+        await view.refreshMonthOnResume();
+        assert.match(fetchedUrl, /month=2026-03/);
+      }
+
+      const utcView = activityView();
+      utcView.token = "zone-token";
+      utcView.calendarTimeZone = "UTC";
+      utcView.now = () => instant;
+      fetchedUrl = "";
+      await utcView.fetchTransactions(true);
+      assert.match(fetchedUrl, /month=2026-02/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps Activity visible after a failed rollover and retries on resume", async () => {
+    const originalFetch = globalThis.fetch;
+    const transaction = createSampleTx();
+    const view = activityView();
+    view.calendarTimeZone = "UTC";
+    let now = new Date("2026-02-28T23:55:00Z");
+    view.now = () => now;
+    let calls = 0;
+    const offline = new Error("Offline");
+    globalThis.fetch = async () => {
+      calls += 1;
+      if (calls === 2) throw offline;
+      return Response.json({
+        transactions: [transaction],
+        total_count: 2,
+        has_more: true,
+        next_offset: 1,
+      });
+    };
+
+    try {
+      await view.loadInitial();
+      now = new Date("2026-03-01T00:05:00Z");
+      await view.refreshMonthOnResume();
+      assert.deepEqual(view.transactions, [transaction]);
+      assert.equal(view.offset, 1);
+      assert.equal(view.hasMore, true);
+      assert.equal(view.error, offline.message);
+      await view.refreshMonthOnResume();
+      assert.equal(calls, 3);
+      assert.equal(view.error, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("restores the matching first page and summary after a network failure", async () => {
     const originalFetch = globalThis.fetch;
     const summary = { month: "2026-11", net_spend: 25.5, total_count: 7 };
@@ -139,6 +220,9 @@ describe("activityView", () => {
       assert.deepEqual(offline.monthSummary, summary);
       assert.equal(offline.totalCount, 7);
       assert.equal(offline.hasMore, false);
+      assert.equal(offline.showingCached, true);
+      assert.equal(offline.error, null);
+      await offline.refreshMonthOnResume();
       assert.equal(offline.showingCached, true);
       assert.equal(offline.error, null);
       globalThis.fetch = async () => Response.json({ transactions: [], total_count: 0 });
