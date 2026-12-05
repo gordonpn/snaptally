@@ -54,9 +54,10 @@ amounts explicitly; do not copy zero-value demo rows into an active month.
   USD per 1 native unit. `CAD` rows and foreign rows with a null `fx_rate` stay
   excluded. Analysis does not convert `CAD` and does not add raw native amounts
   into the USD totals. See `queries/aggregate_monthly_buckets.sql`,
-  `queries/aggregate_category_breakdown.sql`, and
-  `queries/select_month_summary.sql`. Those queries back the shipped monthly
-  and category API (closed #42). Longitudinal windows remain #264.
+  `queries/aggregate_category_breakdown.sql` for the monthly and category
+  analysis endpoints. The transactions response's `month_summary` uses
+  `queries/select_month_summary.sql`, which also excludes Income.
+  Longitudinal windows remain #264.
   Ring-fenced `Property / CAD` rails remain #63 and are not a CAD conversion.
 - `src/config/budget-profile.ts` defines the four-bucket analysis profile, derived
   from intake. `toAnalysisCategory` maps `Savings -> Investments` transactions to
