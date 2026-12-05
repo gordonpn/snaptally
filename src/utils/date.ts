@@ -20,6 +20,26 @@ export function getTodayDate(now: Date = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
+/** Returns the calendar date in an explicit IANA zone, or the local zone when omitted. */
+export function formatCalendarDate(now: Date, timeZone?: string): string {
+  if (Number.isNaN(now.getTime())) {
+    throw new RangeError("Invalid date");
+  }
+  const parts = new Intl.DateTimeFormat("en-US", {
+    ...(timeZone ? { timeZone } : {}),
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  if (!year || !month || !day) {
+    throw new RangeError("Calendar date parts missing");
+  }
+  return `${year}-${month}-${day}`;
+}
+
 /** Returns yesterday's calendar date in local YYYY-MM-DD format. */
 export function getYesterdayDate(now: Date = new Date()): string {
   const target = new Date(now.getTime());
