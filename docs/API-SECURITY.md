@@ -9,7 +9,9 @@ Gross amounts must be finite and nonzero. USD, CAD, and HKD amounts are at most
 1,000,000 in magnitude. TWD and VND gross amounts and reimbursements must be
 integers and are at most 100,000,000 in magnitude. An optional `fx_rate` (USD per
 1 native unit) is accepted only for TWD, HKD, and VND. Omitting it stores null.
-A rate on USD or CAD is rejected.
+A supplied rate must be positive and finite. The API rejects a rate if the
+converted USD gross amount or its scaling for cent rounding overflows. A rate
+on USD or CAD is rejected.
 Bounded negative expense credits are the permanent transaction contract. Record a
 refund or linked reward as a separate negative expense on its credit date in the
 original expense category, preserving the purchase row. Negative Income is rejected.
