@@ -51,7 +51,9 @@ amounts explicitly; do not copy zero-value demo rows into an active month.
   Transactions keep the currency they were entered in: `USD`, `CAD`, `TWD`,
   `HKD`, or `VND`. Monthly and category queries count `USD` rows as entered.
   `CAD`, `TWD`, `HKD`, and `VND` count only when `fx_rate` is present. `fx_rate`
-  is USD per 1 native unit. A null `fx_rate` stays excluded. Analysis does not
+  is USD per 1 native unit. A `CAD`, `TWD`, `HKD`, or `VND` row with a null
+  `fx_rate` stays excluded. `USD` rows count as entered and store a null rate.
+  Analysis does not
   add raw native amounts into the USD totals. See
   `queries/aggregate_monthly_buckets.sql` and
   `queries/aggregate_category_breakdown.sql` for the monthly and category
