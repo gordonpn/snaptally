@@ -19,7 +19,7 @@ export type Subcategory = (typeof BUCKET_SUBCATEGORIES)[ParentBucket][number];
 export const SUPPORTED_CURRENCIES = ["USD", "CAD", "TWD", "HKD", "VND"] as const;
 export type TransactionCurrency = (typeof SUPPORTED_CURRENCIES)[number];
 
-export const FX_CONVERTED_CURRENCIES = ["TWD", "HKD", "VND"] as const;
+export const FX_CONVERTED_CURRENCIES = ["CAD", "TWD", "HKD", "VND"] as const;
 export type FxCurrency = (typeof FX_CONVERTED_CURRENCIES)[number];
 
 export interface CurrencyConfig {
@@ -47,7 +47,7 @@ export const CURRENCY_CONFIG: Readonly<Record<TransactionCurrency, CurrencyConfi
     decimals: 2,
     keypadMaxUnits: TWO_DECIMAL_KEYPAD_MAX_CENTS,
     apiMaxAmount: TWO_DECIMAL_API_MAX_AMOUNT,
-    fxConverted: false,
+    fxConverted: true,
   },
   TWD: {
     code: "TWD",
@@ -139,9 +139,6 @@ export function convertToUsd(
   }
   if (currency === "USD") {
     return roundHalfAwayFromZero(amount, 2);
-  }
-  if (!isFxConvertedCurrency(currency)) {
-    return null;
   }
   if (typeof fxRate !== "number" || !Number.isFinite(fxRate) || fxRate <= 0) {
     return null;
