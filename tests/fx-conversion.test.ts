@@ -351,4 +351,65 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
       sqlite.close();
     }
   });
+
+  it("preserves net cents before SQL FX conversion when reimbursement subtraction leaves float noise", async () => {
+    const { db, sqlite } = createD1Adapter();
+    try {
+      const postRes = await handlePost(
+        postRequest({
+          id: "tx-cad-float-net",
+          date: "2026-12-14",
+          card: "RBC Visa",
+          parent_bucket: "Fixed Costs",
+          subcategory: "Groceries",
+          merchant: "Float Check",
+          gross_amount: 99.99,
+          reimbursement: 99.97,
+          currency: "CAD",
+          fx_rate: 0.75,
+        }),
+        db,
+        insertTransactionQuery,
+        TEST_TOKEN,
+      );
+      assert.strictEqual(postRes.status, 201);
+
+      const listRes = await handleGetTransactions(
+        getRequest("/api/transactions?month=2026-12"),
+        db,
+        TEST_TOKEN,
+      );
+      assert.strictEqual(listRes.status, 200);
+      const listBody = (await listRes.json()) as PaginatedTransactionsResponse;
+      assert.deepStrictEqual(listBody.month_summary, {
+        month: "2026-12",
+        net_spend: 0.02,
+        total_count: 1,
+      });
+
+      const monthlyRes = await handleGetMonthly(
+        getRequest("/api/analysis/monthly?month=2026-12"),
+        db,
+        TEST_TOKEN,
+        new Date("2026-12-15T12:00:00Z"),
+      );
+      assert.strictEqual(monthlyRes.status, 200);
+      const monthlyBody = (await monthlyRes.json()) as MonthlyAnalysisResponse;
+      assert.strictEqual(monthlyBody.total_net_spend, 0.02);
+      const fixedCosts = monthlyBody.buckets.find((b) => b.parent_bucket === "Fixed Costs");
+      assert.strictEqual(fixedCosts?.net_spend, 0.02);
+
+      const catRes = await handleGetCategories(
+        getRequest("/api/analysis/categories?month=2026-12&bucket=Fixed%20Costs"),
+        db,
+        TEST_TOKEN,
+      );
+      assert.strictEqual(catRes.status, 200);
+      const catBody = (await catRes.json()) as CategoryBreakdownResponse;
+      assert.strictEqual(catBody.net_spend, 0.02);
+      assert.strictEqual(catBody.categories[0]?.net_spend, 0.02);
+    } finally {
+      sqlite.close();
+    }
+  });
 });

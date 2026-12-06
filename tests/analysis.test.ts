@@ -550,6 +550,36 @@ describe("GET /api/analysis/monthly", () => {
       sqlite.close();
     }
   });
+
+  it("rounds foreign net_spend to 2 decimal places before SQL FX conversion", async () => {
+    const { db, sqlite } = createD1Adapter();
+    try {
+      insertTx(sqlite, {
+        id: "tx-cad-float-net",
+        date: "2026-09-19",
+        parent_bucket: "Guilt-Free",
+        subcategory: "Dining",
+        gross_amount: 99.99,
+        reimbursement: 99.97,
+        currency: "CAD",
+        fx_rate: 0.75,
+      });
+
+      const response = await handleGetMonthly(
+        authRequest("https://example.com/api/analysis/monthly?month=2026-09"),
+        db,
+        VALID_TOKEN,
+        new Date("2026-09-21T12:00:00Z"),
+      );
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as MonthlyAnalysisResponse;
+      assert.equal(body.total_net_spend, 0.02);
+      const guiltFree = body.buckets.find((bucket) => bucket.parent_bucket === "Guilt-Free");
+      assert.equal(guiltFree?.net_spend, 0.02);
+    } finally {
+      sqlite.close();
+    }
+  });
 });
 
 describe("GET /api/analysis/categories", () => {
@@ -763,6 +793,35 @@ describe("GET /api/analysis/categories", () => {
         .prepare(aggregateCategoryBreakdownQuery)
         .all("2026-09", "Property") as Array<{ parent_bucket: string }>;
       assert.deepStrictEqual(propertyRows, []);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("rounds foreign net_spend to 2 decimal places before SQL FX conversion", async () => {
+    const { db, sqlite } = createD1Adapter();
+    try {
+      insertTx(sqlite, {
+        id: "tx-cad-float-net",
+        date: "2026-09-19",
+        parent_bucket: "Guilt-Free",
+        subcategory: "Dining",
+        gross_amount: 99.99,
+        reimbursement: 99.97,
+        currency: "CAD",
+        fx_rate: 0.75,
+      });
+
+      const response = await handleGetCategories(
+        authRequest("https://example.com/api/analysis/categories?month=2026-09&bucket=Guilt-Free"),
+        db,
+        VALID_TOKEN,
+      );
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as CategoryBreakdownResponse;
+      assert.equal(body.net_spend, 0.02);
+      const dining = body.categories.find((category) => category.subcategory === "Dining");
+      assert.equal(dining?.net_spend, 0.02);
     } finally {
       sqlite.close();
     }

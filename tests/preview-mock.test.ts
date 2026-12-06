@@ -459,6 +459,43 @@ describe("Preview Mock Mode", () => {
     );
   });
 
+  it("rejects fx_rate that overflows after net_spend rounding in POST so GET cannot throw", async () => {
+    localStorage.setItem(PREVIEW_TRANSACTIONS_KEY, JSON.stringify([]));
+
+    const postRes = await handlePreviewApiRequest(
+      new URL("https://preview.pages.dev/api/transactions"),
+      {
+        method: "POST",
+        body: JSON.stringify({
+          id: "cad-rounded-overflow",
+          date: "2026-12-06",
+          card: "Visa",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Dining",
+          merchant: "Overflow Cafe",
+          gross_amount: 0.015,
+          reimbursement: 0,
+          currency: "CAD",
+          fx_rate: 1e308,
+        }),
+      },
+    );
+    assert.strictEqual(postRes.status, 400);
+
+    const getRes = await handlePreviewApiRequest(
+      new URL("https://preview.pages.dev/api/transactions?month=2026-12"),
+    );
+    assert.strictEqual(getRes.status, 200);
+    const body = (await getRes.json()) as {
+      month_summary: { month: string; net_spend: number; total_count: number };
+    };
+    assert.deepStrictEqual(body.month_summary, {
+      month: "2026-12",
+      net_spend: 0,
+      total_count: 0,
+    });
+  });
+
   it("rejects invalid currency and reimbursement payloads in POST", async () => {
     localStorage.setItem(PREVIEW_TRANSACTIONS_KEY, JSON.stringify([]));
     const basePayload = {

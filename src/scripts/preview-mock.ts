@@ -407,13 +407,15 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
       return Response.json({ error: "Invalid payload" }, { status: 400 });
     }
 
+    const netSpend = roundHalfAwayFromZero(grossAmount - reimbursement, 2);
+
     if (rawFxRate !== undefined && rawFxRate !== null) {
       if (
         typeof rawFxRate !== "number" ||
         !Number.isFinite(rawFxRate) ||
         rawFxRate <= 0 ||
         !isFxConvertedCurrency(currency) ||
-        !fxProductIsFinite(grossAmount, rawFxRate)
+        !fxProductIsFinite(netSpend, rawFxRate)
       ) {
         return Response.json({ error: "Invalid payload" }, { status: 400 });
       }
@@ -437,7 +439,7 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
         merchant,
         gross_amount: grossAmount,
         reimbursement,
-        net_spend: roundHalfAwayFromZero(grossAmount - reimbursement, 2),
+        net_spend: netSpend,
         currency,
         fx_rate: fxRate,
         created_at: new Date().toISOString(),
