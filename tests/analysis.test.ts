@@ -63,6 +63,7 @@ function insertTx(
     gross_amount: number;
     reimbursement?: number;
     currency?: string;
+    fx_rate?: number | null;
   },
 ) {
   sqlite
@@ -77,6 +78,7 @@ function insertTx(
       tx.gross_amount,
       tx.reimbursement ?? 0,
       tx.currency ?? "USD",
+      tx.fx_rate ?? null,
     );
 }
 
@@ -253,7 +255,7 @@ describe("GET /api/analysis/monthly", () => {
         subcategory: "Coffee",
         gross_amount: 18.5,
       });
-      // CAD transaction in same month: must be excluded from USD totals
+      // Unrated CAD transaction in same month: must be excluded from USD totals
       insertTx(sqlite, {
         id: "tx-cad",
         date: "2026-09-18",
@@ -261,6 +263,16 @@ describe("GET /api/analysis/monthly", () => {
         subcategory: "Dining",
         gross_amount: 999,
         currency: "CAD",
+      });
+      // Rated CAD transaction in same month: 100 CAD * 0.72 = $72 USD
+      insertTx(sqlite, {
+        id: "tx-cad-rated",
+        date: "2026-09-19",
+        parent_bucket: "Guilt-Free",
+        subcategory: "Dining",
+        gross_amount: 100,
+        currency: "CAD",
+        fx_rate: 0.72,
       });
       // Adjacent month transactions: must be excluded
       insertTx(sqlite, {
@@ -335,7 +347,7 @@ describe("GET /api/analysis/monthly", () => {
 
       assert.equal(body.month, "2026-09");
       assert.equal(body.currency, "USD");
-      assert.equal(body.total_net_spend, 3300);
+      assert.equal(body.total_net_spend, 3372);
       assert.equal(body.total_target_amount, 4250);
 
       assert.deepEqual(body.buckets, [
@@ -365,21 +377,21 @@ describe("GET /api/analysis/monthly", () => {
         },
         {
           parent_bucket: "Guilt-Free",
-          net_spend: 50,
+          net_spend: 122,
           target_amount: 1000,
-          variance: 950,
-          utilization_percent: 5,
-          transaction_count: 2,
+          variance: 878,
+          utilization_percent: 12.2,
+          transaction_count: 3,
         },
       ]);
 
       assert.deepEqual(body.guilt_free_pacing, {
         target_amount: 1000,
-        net_spend: 50,
-        remaining_allowance: 950,
+        net_spend: 122,
+        remaining_allowance: 878,
         days_in_month: 30,
         days_remaining: 10,
-        daily_burn_rate: 95,
+        daily_burn_rate: 87.8,
       });
 
       assert.deepEqual(body.excluded_income, {
@@ -549,7 +561,7 @@ describe("GET /api/analysis/categories", () => {
         subcategory: "Coffee",
         gross_amount: 12,
       });
-      // CAD row in Guilt-Free excluded
+      // Unrated CAD row in Guilt-Free excluded
       insertTx(sqlite, {
         id: "tx-gf-cad",
         date: "2026-09-08",
@@ -557,6 +569,16 @@ describe("GET /api/analysis/categories", () => {
         subcategory: "Dining",
         gross_amount: 200,
         currency: "CAD",
+      });
+      // Rated CAD row in Guilt-Free converted: 50 CAD * 0.72 = $36 USD
+      insertTx(sqlite, {
+        id: "tx-gf-cad-rated",
+        date: "2026-09-08",
+        parent_bucket: "Guilt-Free",
+        subcategory: "Dining",
+        gross_amount: 50,
+        currency: "CAD",
+        fx_rate: 0.72,
       });
       // Savings -> Investments & Savings -> Emergency Fund
       insertTx(sqlite, {
@@ -612,20 +634,20 @@ describe("GET /api/analysis/categories", () => {
       assert.equal(gfRes.status, 200);
       const gfBody = (await gfRes.json()) as CategoryBreakdownResponse;
       assert.equal(gfBody.bucket, "Guilt-Free");
-      assert.equal(gfBody.net_spend, 145);
+      assert.equal(gfBody.net_spend, 181);
       assert.equal(gfBody.target_amount, 300);
-      assert.equal(gfBody.variance, 155);
-      assert.equal(gfBody.utilization_percent, 48.33);
-      assert.equal(gfBody.transaction_count, 2);
+      assert.equal(gfBody.variance, 119);
+      assert.equal(gfBody.utilization_percent, 60.33);
+      assert.equal(gfBody.transaction_count, 3);
       assert.deepEqual(gfBody.categories, [
         {
           parent_bucket: "Guilt-Free",
           subcategory: "Dining",
-          net_spend: 120,
+          net_spend: 156,
           target_amount: 200,
-          variance: 80,
-          utilization_percent: 60,
-          transaction_count: 1,
+          variance: 44,
+          utilization_percent: 78,
+          transaction_count: 2,
         },
         {
           parent_bucket: "Guilt-Free",

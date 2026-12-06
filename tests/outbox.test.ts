@@ -2704,11 +2704,24 @@ describe("Native Travel Currencies & Legacy Outbox Hydration (Issue #215)", () =
     }
   });
 
-  it("round-trips TWD, HKD, and VND (>1,000,000) items with nullable fx_rate", async () => {
+  it("round-trips CAD, TWD, HKD, and VND (>1,000,000) items with nullable fx_rate", async () => {
     await clearOutbox();
     await clearDeadLetterQueue();
 
     const items: OutboxItem[] = [
+      {
+        id: "cad-1",
+        date: "2026-12-06",
+        card: "Visa",
+        parent_bucket: "Guilt-Free",
+        subcategory: "Dining",
+        merchant: "Montreal Cafe",
+        gross_amount: 42.5,
+        reimbursement: 0,
+        currency: "CAD",
+        fx_rate: 0.72,
+        created_at: "2026-12-06T12:00:00.000Z",
+      },
       {
         id: "twd-1",
         date: "2026-12-13",
@@ -2762,6 +2775,7 @@ describe("Native Travel Currencies & Legacy Outbox Hydration (Issue #215)", () =
         fx: i.fx_rate,
       })),
       [
+        { id: "cad-1", currency: "CAD", gross: 42.5, fx: 0.72 },
         { id: "twd-1", currency: "TWD", gross: 450, fx: 0.0315 },
         { id: "hkd-1", currency: "HKD", gross: 88.5, fx: null },
         { id: "vnd-1", currency: "VND", gross: 2_500_000, fx: 0.0000395 },
@@ -2780,12 +2794,14 @@ describe("Native Travel Currencies & Legacy Outbox Hydration (Issue #215)", () =
 
     try {
       const result = await syncOutbox({ token: "test-token" });
-      assert.strictEqual(result.syncedCount, 3);
+      assert.strictEqual(result.syncedCount, 4);
       assert.strictEqual(result.failedCount, 0);
-      assert.strictEqual(postedPayloads[2].gross_amount, 2_500_000);
-      assert.strictEqual(postedPayloads[2].currency, "VND");
-      assert.strictEqual(postedPayloads[2].fx_rate, 0.0000395);
-      assert.strictEqual(postedPayloads[1].fx_rate, null);
+      assert.strictEqual(postedPayloads[0].currency, "CAD");
+      assert.strictEqual(postedPayloads[0].fx_rate, 0.72);
+      assert.strictEqual(postedPayloads[3].gross_amount, 2_500_000);
+      assert.strictEqual(postedPayloads[3].currency, "VND");
+      assert.strictEqual(postedPayloads[3].fx_rate, 0.0000395);
+      assert.strictEqual(postedPayloads[2].fx_rate, null);
     } finally {
       globalThis.fetch = originalFetch;
       clearRetryTimer();

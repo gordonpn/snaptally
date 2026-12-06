@@ -340,4 +340,122 @@ describe("Preview Mock Mode", () => {
     );
     assert.strictEqual(badEncodingRes.status, 400);
   });
+
+  it("validates fx_rate in POST and converts rated CAD/foreign rows in month_summary", async () => {
+    localStorage.setItem(PREVIEW_TRANSACTIONS_KEY, JSON.stringify([]));
+    const month = "2026-12";
+    const date = `${month}-06`;
+
+    const usdWithRateRes = await handlePreviewApiRequest(
+      new URL("https://preview.pages.dev/api/transactions"),
+      {
+        method: "POST",
+        body: JSON.stringify({
+          id: "usd-bad-rate",
+          date,
+          card: "Visa",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Dining",
+          merchant: "Bad USD",
+          gross_amount: 10,
+          currency: "USD",
+          fx_rate: 1.2,
+        }),
+      },
+    );
+    assert.strictEqual(usdWithRateRes.status, 400);
+
+    const badCadRateRes = await handlePreviewApiRequest(
+      new URL("https://preview.pages.dev/api/transactions"),
+      {
+        method: "POST",
+        body: JSON.stringify({
+          id: "cad-bad-rate",
+          date,
+          card: "Visa",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Dining",
+          merchant: "Bad CAD",
+          gross_amount: 10,
+          currency: "CAD",
+          fx_rate: -0.5,
+        }),
+      },
+    );
+    assert.strictEqual(badCadRateRes.status, 400);
+
+    const posts = [
+      {
+        id: "preview-cad-rated",
+        date,
+        card: "Visa",
+        parent_bucket: "Guilt-Free",
+        subcategory: "Dining",
+        merchant: "Montreal Bistro",
+        gross_amount: 50,
+        reimbursement: 10,
+        currency: "CAD",
+        fx_rate: 0.72,
+      },
+      {
+        id: "preview-cad-unrated",
+        date,
+        card: "Checking",
+        parent_bucket: "Fixed Costs",
+        subcategory: "Transit",
+        merchant: "STM Metro",
+        gross_amount: 36.5,
+        currency: "CAD",
+      },
+      {
+        id: "preview-twd-rated",
+        date,
+        card: "Cash",
+        parent_bucket: "Guilt-Free",
+        subcategory: "Dining",
+        merchant: "Night Market",
+        gross_amount: 355,
+        currency: "TWD",
+        fx_rate: 0.035,
+      },
+      {
+        id: "preview-cad-income",
+        date,
+        card: "Checking",
+        parent_bucket: "Income",
+        subcategory: "Salary",
+        merchant: "Payroll",
+        gross_amount: 1000,
+        currency: "CAD",
+        fx_rate: 0.72,
+      },
+    ];
+
+    for (const payload of posts) {
+      const res = await handlePreviewApiRequest(
+        new URL("https://preview.pages.dev/api/transactions"),
+        { method: "POST", body: JSON.stringify(payload) },
+      );
+      assert.strictEqual(res.status, 201);
+    }
+
+    const getRes = await handlePreviewApiRequest(
+      new URL(`https://preview.pages.dev/api/transactions?month=${month}`),
+    );
+    assert.strictEqual(getRes.status, 200);
+    const body = (await getRes.json()) as {
+      transactions: Array<{ id: string; fx_rate?: number | null }>;
+      month_summary: { month: string; net_spend: number; total_count: number };
+    };
+    // 40 * 0.72 = 28.80; 355 * 0.035 = 12.43; total = 41.23 across 2 rows
+    assert.deepStrictEqual(body.month_summary, {
+      month,
+      net_spend: 41.23,
+      total_count: 2,
+    });
+    assert.strictEqual(
+      body.transactions.find((tx) => tx.id === "preview-cad-unrated")?.fx_rate,
+      null,
+    );
+  });
 });

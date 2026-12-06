@@ -3489,13 +3489,14 @@ describe("Native Travel Currencies & FX Rate Intake (Issue #215)", () => {
     assert.strictEqual(form.formattedAmount, "$88.50");
   });
 
-  it("ignores unsupported currencies and never applies fx_rate to USD or CAD", () => {
+  it("ignores unsupported currencies, applies fx_rate to CAD, and never applies fx_rate to USD", () => {
     const form = intakeForm();
     form.setCurrency("EUR" as TransactionCurrency);
     assert.strictEqual(form.currency, "USD");
 
     form.applyBackgroundFxRates({ USD: 1.25, CAD: 0.72, TWD: 0.031, HKD: -1, VND: 0 });
-    assert.deepStrictEqual(form.fxRates, { TWD: 0.031 });
+    assert.deepStrictEqual(form.fxRates, { CAD: 0.72, TWD: 0.031 });
+    assert.strictEqual(form.isFxCurrency, false);
     assert.strictEqual(form.fxRate, null);
     assert.strictEqual(form.formattedUsdEquivalent, "");
 
@@ -3506,10 +3507,76 @@ describe("Native Travel Currencies & FX Rate Intake (Issue #215)", () => {
     assert.strictEqual(form.formattedUsdEquivalent, "");
 
     form.setCurrency("CAD");
-    assert.strictEqual(form.isFxCurrency, false);
-    assert.strictEqual(form.fxRate, null);
-    assert.strictEqual(form.usdEquivalent, null);
-    assert.strictEqual(form.formattedUsdEquivalent, "");
+    assert.strictEqual(form.isFxCurrency, true);
+    assert.strictEqual(form.fxRateInput, "0.72");
+    assert.strictEqual(form.fxRate, 0.72);
+    assert.strictEqual(form.usdEquivalent, 3.6);
+    assert.strictEqual(form.formattedUsdEquivalent, "$3.60");
+  });
+
+  it("caches and protects manual CAD fx_rate edits and saves null when unrated offline", async () => {
+    const mockStorage = new MockLocalStorage();
+    mockStorage.setItem(FX_RATES_STORAGE_KEY, JSON.stringify({ CAD: 0.72 }));
+    const originalLocalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      value: mockStorage,
+      writable: true,
+      configurable: true,
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("Offline");
+    };
+
+    try {
+      const form = intakeForm();
+      form.init();
+      form.setCurrency("CAD");
+      assert.strictEqual(form.isFxCurrency, true);
+      assert.strictEqual(form.fxRateInput, "0.72");
+
+      // Dirty manual edit survives background refresh while updating cache for future entries
+      form.updateFxRate("0.75");
+      assert.strictEqual(form.fxRateDirty, true);
+      await form.refreshFxRates(async () => ({ CAD: 0.74 }));
+      assert.strictEqual(form.fxRates.CAD, 0.74);
+      assert.strictEqual(form.fxRateInput, "0.75");
+      assert.strictEqual(form.fxRate, 0.75);
+
+      form.card = "Visa";
+      form.merchant = "Montreal Cafe";
+      form.pressDigit(1);
+      form.pressDigit(0);
+      form.pressDigit(0);
+      form.pressDigit(0);
+      assert.strictEqual(await form.submitTransaction(), true);
+      await form.syncTask;
+
+      // Clearing the rate allows saving unrated CAD offline with fx_rate: null
+      form.updateFxRate("");
+      form.card = "Checking";
+      form.merchant = "STM Metro";
+      form.pressDigit(3);
+      form.pressDigit(7);
+      form.pressDigit(5);
+      assert.strictEqual(await form.submitTransaction(), true);
+      await form.syncTask;
+
+      const items = await getOutbox();
+      assert.strictEqual(items.length, 2);
+      assert.strictEqual(items[0].currency, "CAD");
+      assert.strictEqual(items[0].fx_rate, 0.75);
+      assert.strictEqual(items[1].currency, "CAD");
+      assert.strictEqual(items[1].fx_rate, null);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: originalLocalStorage,
+        writable: true,
+        configurable: true,
+      });
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("saves native cash in 0ms offline when cached fx_rate is null without fabricating USD", async () => {

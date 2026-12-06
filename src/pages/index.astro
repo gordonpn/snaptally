@@ -162,13 +162,6 @@ import Layout from "../layouts/Layout.astro";
         :aria-pressed="currency === 'USD'"
         @click="setCurrency('USD')"
       >USD</button>
-      <button
-        type="button"
-        class="neu-pressed rounded-full min-h-[44px] min-w-[44px] px-2.5 sm:px-3 text-xs font-semibold shrink-0 transition-all"
-        :class="currency === 'CAD' ? 'neu-inset-sm text-primary bg-primary/10 outline outline-1 outline-primary/60' : 'neu-raised-sm text-neu-text'"
-        :aria-pressed="currency === 'CAD'"
-        @click="setCurrency('CAD')"
-      >CAD</button>
       <template x-for="c in fxCurrencies" :key="c">
         <button
           type="button"

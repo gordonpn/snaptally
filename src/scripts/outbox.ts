@@ -199,7 +199,7 @@ export function normalizeOutboxCurrency(currency?: string): TransactionCurrency 
   return "USD";
 }
 
-/** Normalizes fx_rate on outbox items, stripping rates on USD/CAD and invalid non-positive values. */
+/** Normalizes fx_rate on outbox items, stripping rates on unconverted currencies and invalid non-positive values. */
 export function normalizeOutboxFxRate(
   currency: TransactionCurrency,
   fxRate?: number | null,

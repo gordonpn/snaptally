@@ -261,7 +261,14 @@ describe("isValidPayload", () => {
       false,
     );
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "USD", fx_rate: 1.0 }), false);
-    assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD", fx_rate: 0.72 }), false);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD", fx_rate: 0.72 }), true);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD", fx_rate: null }), true);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD", fx_rate: 0 }), false);
+    assert.strictEqual(isValidPayload({ ...validPayload, currency: "CAD", fx_rate: -0.72 }), false);
+    assert.strictEqual(
+      isValidPayload({ ...validPayload, currency: "CAD", gross_amount: 2, fx_rate: 1e308 }),
+      false,
+    );
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "TWD", fx_rate: 0 }), false);
     assert.strictEqual(isValidPayload({ ...validPayload, currency: "TWD", fx_rate: -0.03 }), false);
     assert.strictEqual(
@@ -1994,22 +2001,23 @@ describe("Recent Transactions SQLite Query Integration", () => {
 });
 
 describe("Paginated Transactions SQLite Query Integration", () => {
-  it("excludes income and CAD from monthly expenses while retaining credits and month boundaries", () => {
+  it("excludes income and unrated CAD from monthly expenses while converting rated CAD and retaining credits", () => {
     const db = createTestDatabase();
     try {
       const insert = db.prepare(insertTransactionQuery);
       const rows = [
-        ["expense-start", "2026-12-01", "Guilt-Free", 100, 20, "USD"],
-        ["expense-end", "2026-12-31", "Fixed Costs", 50, 0, "USD"],
-        ["credit", "2026-12-15", "Guilt-Free", -10, 0, "USD"],
-        ["salary", "2026-12-15", "Income", 5000, 0, "USD"],
-        ["other-income", "2026-12-20", "Income", 100, 0, "USD"],
-        ["cad", "2026-12-15", "Fixed Costs", 200, 0, "CAD"],
-        ["previous-month", "2026-11-30", "Fixed Costs", 300, 0, "USD"],
-        ["next-year", "2027-01-01", "Fixed Costs", 400, 0, "USD"],
-        ["income-only", "2026-02-28", "Income", 5000, 0, "USD"],
+        ["expense-start", "2026-12-01", "Guilt-Free", 100, 20, "USD", null],
+        ["expense-end", "2026-12-31", "Fixed Costs", 50, 0, "USD", null],
+        ["credit", "2026-12-15", "Guilt-Free", -10, 0, "USD", null],
+        ["salary", "2026-12-15", "Income", 5000, 0, "USD", null],
+        ["other-income", "2026-12-20", "Income", 100, 0, "USD", null],
+        ["cad-unrated", "2026-12-15", "Fixed Costs", 200, 0, "CAD", null],
+        ["cad-rated", "2026-12-16", "Fixed Costs", 100, 0, "CAD", 0.72],
+        ["previous-month", "2026-11-30", "Fixed Costs", 300, 0, "USD", null],
+        ["next-year", "2027-01-01", "Fixed Costs", 400, 0, "USD", null],
+        ["income-only", "2026-02-28", "Income", 5000, 0, "USD", null],
       ] as const;
-      for (const [id, date, bucket, gross, reimbursement, currency] of rows) {
+      for (const [id, date, bucket, gross, reimbursement, currency, fxRate] of rows) {
         insert.run(
           id,
           date,
@@ -2020,13 +2028,14 @@ describe("Paginated Transactions SQLite Query Integration", () => {
           gross,
           reimbursement,
           currency,
+          fxRate,
         );
       }
 
       const summary = db.prepare(selectMonthSummaryQuery);
       assert.deepStrictEqual(
         { ...summary.get("2026-12") },
-        { month_net_spend: 120, month_count: 3 },
+        { month_net_spend: 192, month_count: 4 },
       );
       for (const month of ["2026-02", "2026-03"]) {
         assert.deepStrictEqual({ ...summary.get(month) }, { month_net_spend: 0, month_count: 0 });
