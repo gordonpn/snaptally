@@ -1,4 +1,14 @@
-import { BUCKET_SUBCATEGORIES } from "../config/intake.ts";
+import {
+  BUCKET_SUBCATEGORIES,
+  convertToUsd,
+  fxProductIsFinite,
+  getCurrencyMaxAmount,
+  isFxConvertedCurrency,
+  isSupportedCurrency,
+  isZeroDecimalCurrency,
+  roundHalfAwayFromZero,
+  type TransactionCurrency,
+} from "../config/intake.ts";
 import type { RecentTransaction } from "./intake-form.ts";
 
 export const PREVIEW_TRANSACTIONS_KEY = "snaptally_preview_transactions";
@@ -345,11 +355,22 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
     const subcategory = typeof body.subcategory === "string" ? body.subcategory.trim() : "";
     const merchant = typeof body.merchant === "string" ? body.merchant.trim() : "";
     const grossAmount = typeof body.gross_amount === "number" ? body.gross_amount : Number.NaN;
-    const reimbursement =
-      typeof body.reimbursement === "number" && Number.isFinite(body.reimbursement)
-        ? body.reimbursement
-        : 0;
-    const currency = typeof body.currency === "string" ? body.currency.trim() : "USD";
+    const rawReimbursement = body.reimbursement;
+    const rawCurrency = body.currency;
+    const rawFxRate = body.fx_rate;
+
+    if (
+      rawCurrency !== undefined &&
+      (typeof rawCurrency !== "string" ||
+        rawCurrency.trim().length === 0 ||
+        rawCurrency.length > 3 ||
+        !isSupportedCurrency(rawCurrency.toUpperCase()))
+    ) {
+      return Response.json({ error: "Invalid payload" }, { status: 400 });
+    }
+    const currency: TransactionCurrency =
+      typeof rawCurrency === "string" ? (rawCurrency.toUpperCase() as TransactionCurrency) : "USD";
+    const maxAmount = getCurrencyMaxAmount(currency);
 
     const allowedSubs = BUCKET_SUBCATEGORIES[parentBucket as keyof typeof BUCKET_SUBCATEGORIES];
     if (
@@ -359,10 +380,48 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
       !allowedSubs?.includes(subcategory) ||
       !merchant ||
       !Number.isFinite(grossAmount) ||
-      grossAmount === 0
+      grossAmount === 0 ||
+      (isZeroDecimalCurrency(currency) && !Number.isInteger(grossAmount)) ||
+      Math.abs(grossAmount) > maxAmount
     ) {
       return Response.json({ error: "Invalid payload" }, { status: 400 });
     }
+
+    if (
+      rawReimbursement !== undefined &&
+      rawReimbursement !== null &&
+      (typeof rawReimbursement !== "number" ||
+        !Number.isFinite(rawReimbursement) ||
+        rawReimbursement < 0 ||
+        (isZeroDecimalCurrency(currency) && !Number.isInteger(rawReimbursement)) ||
+        rawReimbursement > maxAmount)
+    ) {
+      return Response.json({ error: "Invalid payload" }, { status: 400 });
+    }
+    const reimbursement = typeof rawReimbursement === "number" ? rawReimbursement : 0;
+
+    if (
+      (grossAmount < 0 && reimbursement !== 0) ||
+      (grossAmount > 0 && reimbursement > grossAmount)
+    ) {
+      return Response.json({ error: "Invalid payload" }, { status: 400 });
+    }
+
+    const netSpend = roundHalfAwayFromZero(grossAmount - reimbursement, 2);
+
+    if (rawFxRate !== undefined && rawFxRate !== null) {
+      if (
+        typeof rawFxRate !== "number" ||
+        !Number.isFinite(rawFxRate) ||
+        rawFxRate <= 0 ||
+        !isFxConvertedCurrency(currency) ||
+        !fxProductIsFinite(netSpend, rawFxRate)
+      ) {
+        return Response.json({ error: "Invalid payload" }, { status: 400 });
+      }
+    }
+    const fxRate =
+      isFxConvertedCurrency(currency) && typeof rawFxRate === "number" ? rawFxRate : null;
 
     const id =
       typeof body.id === "string" && body.id.trim().length > 0
@@ -380,8 +439,9 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
         merchant,
         gross_amount: grossAmount,
         reimbursement,
-        net_spend: Number((grossAmount - reimbursement).toFixed(2)),
+        net_spend: netSpend,
         currency,
+        fx_rate: fxRate,
         created_at: new Date().toISOString(),
       };
       savePreviewTransactions(sortTransactionsDesc([created, ...transactions]));
@@ -416,13 +476,28 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
     const hasMore = offset + page.length < filtered.length;
     const nextOffset = hasMore ? offset + page.length : null;
 
-    const monthRows = all.filter(
-      (tx) =>
-        tx.date.startsWith(targetMonth) &&
-        tx.parent_bucket !== "Income" &&
-        (tx.currency ?? "USD") === "USD",
-    );
-    const monthNetSpend = Number(monthRows.reduce((sum, tx) => sum + tx.net_spend, 0).toFixed(2));
+    let monthNetSpend = 0;
+    let monthCount = 0;
+    for (const tx of all) {
+      if (
+        !tx.date.startsWith(targetMonth) ||
+        tx.parent_bucket === "Income" ||
+        tx.parent_bucket === "Property"
+      ) {
+        continue;
+      }
+      const upper = (tx.currency ?? "USD").trim().toUpperCase();
+      if (!isSupportedCurrency(upper)) {
+        continue;
+      }
+      const converted = convertToUsd(tx.net_spend, upper, tx.fx_rate);
+      if (converted === null) {
+        continue;
+      }
+      monthNetSpend += converted;
+      monthCount += 1;
+    }
+    monthNetSpend = roundHalfAwayFromZero(monthNetSpend, 2);
 
     return Response.json({
       transactions: page,
@@ -432,7 +507,7 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
       month_summary: {
         month: targetMonth,
         net_spend: monthNetSpend,
-        total_count: monthRows.length,
+        total_count: monthCount,
       },
     });
   }

@@ -4,6 +4,31 @@ import { TEST_TOKEN } from "./helpers";
 // Keep requests observable by Playwright; service workers can bypass network routes.
 test.use({ serviceWorkers: "block" });
 
+test.describe("Activity local month", () => {
+  test.use({ timezoneId: "Asia/Ho_Chi_Minh" });
+
+  test("requests the new month when returning to Activity", async ({ page }) => {
+    await page.clock.setFixedTime(new Date("2026-02-28T16:55:00Z"));
+    await page.addInitScript((token) => {
+      localStorage.setItem("snaptally_api_token", token);
+    }, TEST_TOKEN);
+    await page.route("**/api/transactions*", async (route) => {
+      await route.fulfill({
+        json: { transactions: [], total_count: 0, has_more: false, next_offset: null },
+      });
+    });
+
+    const initial = page.waitForResponse(/\/api\/transactions\?.*month=2026-02/);
+    await page.goto("/activity");
+    await initial;
+
+    await page.clock.setFixedTime(new Date("2026-02-28T17:05:00Z"));
+    const resumed = page.waitForResponse(/\/api\/transactions\?.*month=2026-03/);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await resumed;
+  });
+});
+
 interface PresentationCase {
   id: string;
   merchant: string;

@@ -1,5 +1,12 @@
 # Implementation Decisions Log
 
+## 2026-12-06: Convert rated CAD transactions into USD totals using per-transaction fx_rate
+
+- Decision: Allow optional positive finite `fx_rate` (USD per 1 CAD) on `CAD` transactions via migration `0009_allow_fx_rate_on_cad.sql`, add `CAD` to `FX_CONVERTED_CURRENCIES`, and include rated `CAD` rows alongside rated `TWD`, `HKD`, and `VND` rows in USD monthly and category aggregations while keeping unrated `CAD` rows excluded. Ring-fence `#63` `Property` flows by bucket rather than by currency.
+- Rationale: Realized USD-equivalent reporting for CAD personal spending requires the same per-transaction `fx_rate` conversion model used by travel cash, whereas ring-fencing `#63` `Property` by bucket avoids conflating personal CAD expenses with property inflows and outflows.
+- Rejected alternatives: Continuing to exclude all `CAD` rows from USD totals regardless of `fx_rate`, or ring-fencing `Property` by currency code (`CAD`).
+- Source: [architecture.md](architecture.md)
+
 ## 2026-12-02: Select the review provider without sharing provider secrets
 
 - Decision: Share only a gateway-selection boolean at job scope and pass provider credentials to validation and the selected reviewer. An absent or empty gateway token selects direct DeepSeek; a configured gateway failure remains visible.

@@ -688,8 +688,14 @@ describe("Monthly budget targets migration (0006)", () => {
 
 describe("FX Rate Column Migration (0008_add_fx_rate_to_transactions.sql)", () => {
   it("adds nullable fx_rate column, preserves existing rows, and enforces positive/currency invariants", (t) => {
-    const db = createTestDatabase();
+    const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
+    db.exec("PRAGMA foreign_keys = ON;");
+    for (const file of readdirSync(resolve("migrations")).sort()) {
+      if (file.endsWith(".sql") && file <= "0008_add_fx_rate_to_transactions.sql") {
+        db.exec(readFileSync(resolve("migrations", file), "utf-8"));
+      }
+    }
 
     db.prepare(`
       INSERT INTO transactions (
@@ -744,5 +750,59 @@ describe("FX Rate Column Migration (0008_add_fx_rate_to_transactions.sql)", () =
     assert.throws(() => {
       db.prepare("UPDATE transactions SET fx_rate = 1.0 WHERE id = 'tx-usd-null-fx'").run();
     }, /USD and CAD transactions cannot have an fx_rate/);
+  });
+});
+
+describe("CAD FX Rate Migration (0009_allow_fx_rate_on_cad.sql)", () => {
+  it("allows positive finite or null fx_rate on CAD insert and update while rejecting USD fx_rate", (t) => {
+    const db = createTestDatabase();
+    t.after(() => db.close());
+
+    db.prepare(`
+      INSERT INTO transactions (
+        id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+      ) VALUES
+        ('tx-cad-rated', '2026-12-06', 'Visa', 'Guilt-Free', 'Dining', 'Montreal Cafe', 25.0, 0.0, 'CAD', 0.72),
+        ('tx-cad-unrated', '2026-12-06', 'Checking', 'Fixed Costs', 'Transit', 'STM Metro', 36.5, 0.0, 'CAD', NULL),
+        ('tx-usd-unrated', '2026-12-06', 'Visa', 'Guilt-Free', 'Dining', 'US Diner', 18.0, 0.0, 'USD', NULL)
+    `).run();
+
+    const cadRated = db
+      .prepare("SELECT currency, fx_rate FROM transactions WHERE id = ?")
+      .get("tx-cad-rated") as { currency: string; fx_rate: number | null };
+    assert.strictEqual(cadRated.currency, "CAD");
+    assert.strictEqual(cadRated.fx_rate, 0.72);
+
+    const cadUnrated = db
+      .prepare("SELECT currency, fx_rate FROM transactions WHERE id = ?")
+      .get("tx-cad-unrated") as { currency: string; fx_rate: number | null };
+    assert.strictEqual(cadUnrated.currency, "CAD");
+    assert.strictEqual(cadUnrated.fx_rate, null);
+
+    // Updating CAD between NULL and positive finite fx_rate succeeds
+    db.prepare("UPDATE transactions SET fx_rate = 0.73 WHERE id = 'tx-cad-unrated'").run();
+    const cadNowRated = db
+      .prepare("SELECT fx_rate FROM transactions WHERE id = ?")
+      .get("tx-cad-unrated") as { fx_rate: number | null };
+    assert.strictEqual(cadNowRated.fx_rate, 0.73);
+
+    db.prepare("UPDATE transactions SET fx_rate = NULL WHERE id = 'tx-cad-rated'").run();
+    const cadNowNull = db
+      .prepare("SELECT fx_rate FROM transactions WHERE id = ?")
+      .get("tx-cad-rated") as { fx_rate: number | null };
+    assert.strictEqual(cadNowNull.fx_rate, null);
+
+    // USD with non-null fx_rate still aborts on INSERT and UPDATE
+    assert.throws(() => {
+      db.prepare(`
+        INSERT INTO transactions (
+          id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+        ) VALUES ('tx-usd-bad-fx', '2026-12-06', 'Visa', 'Guilt-Free', 'Dining', 'Shop', 10.0, 0.0, 'USD', 1.0)
+      `).run();
+    }, /USD transactions cannot have an fx_rate/);
+
+    assert.throws(() => {
+      db.prepare("UPDATE transactions SET fx_rate = 1.0 WHERE id = 'tx-usd-unrated'").run();
+    }, /USD transactions cannot have an fx_rate/);
   });
 });

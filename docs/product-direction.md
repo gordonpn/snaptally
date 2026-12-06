@@ -29,7 +29,7 @@ SnapTally is a single-user personal **Cash-Flow and Spending Decision System**. 
 
 1. **CI reliability (`#204`, completed via merged PR `#210`):** Stabilize browser storage fixture isolation and `outbox.ts` coverage determinism.
 2. **Non-card rails and Canadian boundary (`#63`, related `#161`):** Support `Checking` / `e-Transfer` non-card entry and a ring-fenced `Property / CAD` category excluded from personal store gauges (covers Dec 1 and Jan 1 mortgage/rent cycles).
-3. **Offline-safe foreign cash (`#215`, `#216`):** Support `TWD`, `HKD`, and `VND` cash intake with background-refreshed + manually editable `fx_rate` persisted per transaction, 0-decimal keypad entry for `VND`/`TWD`, raised numeric caps, and validated Asia timezone date boundaries. (No-FX-fee credit cards abroad continue logging directly in `USD`.)
+3. **Offline-safe foreign cash (`#215`, completed) and Asia date boundaries (`#216`):** `TWD`, `HKD`, and `VND` cash intake supports 0-decimal keypad entry for `VND` and `TWD` and the raised numeric caps. Enter an optional `fx_rate` in USD per 1 native unit. The app caches the last submitted rate per currency for reuse and does not fetch rates automatically. `#216` still covers local date boundaries across midnight and the Taipei, Hong Kong, and Vietnam time zones. (No-FX-fee credit cards abroad continue logging directly in `USD`.)
 4. **Trip tagging (`#224`) and Store Guardrail (`#225`):** Add optional `trip` tag with an Active Trip Settings preset + USD Trip Allowance, surfaced in a non-blocking Store `% budget used` strip on `/`.
 
 ### Horizon 2: Home Overview and Direction (Post-December 12, 2026)

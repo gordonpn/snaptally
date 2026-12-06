@@ -429,10 +429,11 @@ describe("Currency selection and display", () => {
 
     assert.match(indexContent, /aria-label="Transaction currency"/);
     assert.match(indexContent, /@click="setCurrency\('USD'\)"/);
-    assert.match(indexContent, /@click="setCurrency\('CAD'\)"/);
+    assert.match(indexContent, /x-for="c in fxCurrencies"/);
+    assert.match(indexContent, /@click="setCurrency\(c\)"/);
 
     const currencyButtons = [
-      ...indexContent.matchAll(/<button[^>]*@click="setCurrency\('[A-Z]{3}'\)"[^>]*>/g),
+      ...indexContent.matchAll(/<button[^>]*@click="setCurrency\((?:'USD'|c)\)"[^>]*>/g),
     ].map(([button]) => button);
     assert.strictEqual(currencyButtons.length, 2);
     for (const button of currencyButtons) {
@@ -440,7 +441,7 @@ describe("Currency selection and display", () => {
       assert.match(button, /min-w-\[44px\]/);
     }
     assert.match(indexContent, /:aria-pressed="currency === 'USD'"/);
-    assert.match(indexContent, /:aria-pressed="currency === 'CAD'"/);
+    assert.match(indexContent, /:aria-pressed="currency === c"/);
 
     assert.match(activityContent, /tx\.currency !== 'USD'/);
     assert.match(activityContent, /x-text="tx\.currency"/);

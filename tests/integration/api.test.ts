@@ -645,6 +645,15 @@ test("HTTP API through Pages Functions and migrated local D1", async (t) => {
       reimbursement: 0,
     });
     await insert({ date, currency: "CAD", gross_amount: 100 });
+    await insert({
+      date,
+      parent_bucket: "Guilt-Free",
+      subcategory: "Dining",
+      currency: "CAD",
+      gross_amount: 50,
+      reimbursement: 0,
+      fx_rate: 0.72,
+    });
     await insert({ date: "2024-05-01", gross_amount: 100 });
     await insert({
       date,
@@ -659,9 +668,16 @@ test("HTTP API through Pages Functions and migrated local D1", async (t) => {
     const monthly: MonthlyAnalysisResponse = await monthlyResponse.json();
     assert.equal(monthly.month, analysisMonth);
     assert.equal(monthly.currency, "USD");
-    assert.equal(monthly.total_net_spend, 47);
+    assert.equal(monthly.total_net_spend, 83);
     assert.deepEqual(monthly.excluded_income, { net_spend: 300, transaction_count: 1 });
     assert.deepEqual(monthly.unrecognized_categories, []);
+
+    const listMonth = await listing(`?month=${analysisMonth}`);
+    assert.deepEqual(listMonth.month_summary, {
+      month: analysisMonth,
+      net_spend: 83,
+      total_count: 4,
+    });
 
     const categoriesResponse = await request(analysisCategories);
     assert.equal(categoriesResponse.status, 200);
@@ -669,8 +685,8 @@ test("HTTP API through Pages Functions and migrated local D1", async (t) => {
     assert.equal(breakdown.month, analysisMonth);
     assert.equal(breakdown.currency, "USD");
     assert.equal(breakdown.bucket, "Guilt-Free");
-    assert.equal(breakdown.net_spend, 7);
-    assert.equal(breakdown.transaction_count, 2);
+    assert.equal(breakdown.net_spend, 43);
+    assert.equal(breakdown.transaction_count, 3);
     assert.deepEqual(
       breakdown.categories.map(({ subcategory, net_spend, transaction_count }) => ({
         subcategory,
@@ -678,7 +694,7 @@ test("HTTP API through Pages Functions and migrated local D1", async (t) => {
         transaction_count,
       })),
       [
-        { subcategory: "Dining", net_spend: 10, transaction_count: 1 },
+        { subcategory: "Dining", net_spend: 46, transaction_count: 2 },
         { subcategory: "Shopping", net_spend: -3, transaction_count: 1 },
       ],
     );

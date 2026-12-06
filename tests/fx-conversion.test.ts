@@ -81,7 +81,9 @@ describe("FX conversion and half-away-from-zero rounding", () => {
     assert.throws(() => roundHalfAwayFromZero(0.01 * Number.MAX_VALUE, 2), RangeError);
   });
 
-  it("converts TWD, HKD, and VND only when positive finite fx_rate is present and never converts CAD", () => {
+  it("converts CAD, TWD, HKD, and VND only when positive finite fx_rate is present", () => {
+    assert.strictEqual(convertToUsd(100, "CAD", 0.72), 72);
+    assert.strictEqual(convertToUsd(12.35, "CAD", 0.73), 9.02);
     assert.strictEqual(convertToUsd(355, "TWD", 0.035), 12.43);
     assert.strictEqual(convertToUsd(50_000, "VND", 0.0000395), 1.98);
     assert.strictEqual(convertToUsd(-50_000, "VND", 0.0000395), -1.98);
@@ -92,9 +94,11 @@ describe("FX conversion and half-away-from-zero rounding", () => {
     assert.strictEqual(fxProductIsFinite(Number.NaN, 1), false);
     assert.strictEqual(fxProductIsFinite(1, Number.NaN), false);
 
-    // USD passes through rounded; CAD is never converted; unrated foreign cash returns null
+    // USD passes through rounded; unrated CAD/TWD/HKD/VND return null
     assert.strictEqual(convertToUsd(19.99, "USD", null), 19.99);
-    assert.strictEqual(convertToUsd(100, "CAD", 0.72), null);
+    assert.strictEqual(convertToUsd(100, "CAD", null), null);
+    assert.strictEqual(convertToUsd(100, "CAD", 0), null);
+    assert.strictEqual(convertToUsd(100, "CAD", -0.72), null);
     assert.strictEqual(convertToUsd(350, "TWD", null), null);
     assert.strictEqual(convertToUsd(350, "TWD", 0), null);
     assert.strictEqual(convertToUsd(350, "TWD", -0.03), null);
@@ -131,7 +135,7 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
           gross_amount: 25.0,
           currency: "USD",
         },
-        // CAD expense: 100 CAD must NEVER be added to USD totals
+        // Unrated CAD expense: 100 CAD with fx_rate null must NEVER be added to USD totals
         {
           id: "tx-cad-excluded",
           date: "2026-12-14",
@@ -141,6 +145,19 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
           merchant: "Montreal Bistro",
           gross_amount: 100.0,
           currency: "CAD",
+        },
+        // Rated CAD expense with reimbursement: net 40 CAD * 0.72 = $28.80 USD
+        {
+          id: "tx-cad-rated",
+          date: "2026-12-14",
+          card: "RBC Visa",
+          parent_bucket: "Fixed Costs",
+          subcategory: "Groceries",
+          merchant: "IGA Montreal",
+          gross_amount: 50.0,
+          reimbursement: 10.0,
+          currency: "CAD",
+          fx_rate: 0.72,
         },
         // Rated TWD cash with reimbursement: net 355 TWD * 0.035 = 12.425 -> $12.43 USD
         {
@@ -223,8 +240,8 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
 
       // Expected USD total:
       // Dining: 25.00 (USD) + 12.43 (TWD) + 59.25 (VND) - 1.98 (VND refund) = 94.70
-      // Transit: 11.37 (HKD)
-      // Total: 94.70 + 11.37 = 106.07 across 5 USD-valued rows
+      // Fixed Costs: 11.37 (HKD) + 28.80 (CAD) = 40.17
+      // Total: 94.70 + 40.17 = 134.87 across 6 USD-valued rows
       const listRes = await handleGetTransactions(
         getRequest("/api/transactions?month=2026-12"),
         db,
@@ -232,11 +249,11 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
       );
       assert.strictEqual(listRes.status, 200);
       const listBody = (await listRes.json()) as PaginatedTransactionsResponse;
-      assert.strictEqual(listBody.total_count, 8);
+      assert.strictEqual(listBody.total_count, 9);
       assert.deepStrictEqual(listBody.month_summary, {
         month: "2026-12",
-        net_spend: 106.07,
-        total_count: 5,
+        net_spend: 134.87,
+        total_count: 6,
       });
 
       const unratedVnd = listBody.transactions.find((t) => t.id === "tx-vnd-unrated");
@@ -257,13 +274,13 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
       );
       assert.strictEqual(monthlyRes.status, 200);
       const monthlyBody = (await monthlyRes.json()) as MonthlyAnalysisResponse;
-      assert.strictEqual(monthlyBody.total_net_spend, 106.07);
+      assert.strictEqual(monthlyBody.total_net_spend, 134.87);
       const guiltFree = monthlyBody.buckets.find((b) => b.parent_bucket === "Guilt-Free");
       const fixedCosts = monthlyBody.buckets.find((b) => b.parent_bucket === "Fixed Costs");
       assert.strictEqual(guiltFree?.net_spend, 94.7);
       assert.strictEqual(guiltFree?.transaction_count, 4);
-      assert.strictEqual(fixedCosts?.net_spend, 11.37);
-      assert.strictEqual(fixedCosts?.transaction_count, 1);
+      assert.strictEqual(fixedCosts?.net_spend, 40.17);
+      assert.strictEqual(fixedCosts?.transaction_count, 2);
 
       const catRes = await handleGetCategories(
         getRequest("/api/analysis/categories?month=2026-12&bucket=Guilt-Free"),
@@ -330,6 +347,67 @@ describe("Mixed-currency SQLite and API accounting (Issue #215)", () => {
       };
       assert.strictEqual(boundarySummary.month_net_spend, 3_100_000);
       assert.strictEqual(boundarySummary.month_count, 1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("preserves net cents before SQL FX conversion when reimbursement subtraction leaves float noise", async () => {
+    const { db, sqlite } = createD1Adapter();
+    try {
+      const postRes = await handlePost(
+        postRequest({
+          id: "tx-cad-float-net",
+          date: "2026-12-14",
+          card: "RBC Visa",
+          parent_bucket: "Fixed Costs",
+          subcategory: "Groceries",
+          merchant: "Float Check",
+          gross_amount: 99.99,
+          reimbursement: 99.97,
+          currency: "CAD",
+          fx_rate: 0.75,
+        }),
+        db,
+        insertTransactionQuery,
+        TEST_TOKEN,
+      );
+      assert.strictEqual(postRes.status, 201);
+
+      const listRes = await handleGetTransactions(
+        getRequest("/api/transactions?month=2026-12"),
+        db,
+        TEST_TOKEN,
+      );
+      assert.strictEqual(listRes.status, 200);
+      const listBody = (await listRes.json()) as PaginatedTransactionsResponse;
+      assert.deepStrictEqual(listBody.month_summary, {
+        month: "2026-12",
+        net_spend: 0.02,
+        total_count: 1,
+      });
+
+      const monthlyRes = await handleGetMonthly(
+        getRequest("/api/analysis/monthly?month=2026-12"),
+        db,
+        TEST_TOKEN,
+        new Date("2026-12-15T12:00:00Z"),
+      );
+      assert.strictEqual(monthlyRes.status, 200);
+      const monthlyBody = (await monthlyRes.json()) as MonthlyAnalysisResponse;
+      assert.strictEqual(monthlyBody.total_net_spend, 0.02);
+      const fixedCosts = monthlyBody.buckets.find((b) => b.parent_bucket === "Fixed Costs");
+      assert.strictEqual(fixedCosts?.net_spend, 0.02);
+
+      const catRes = await handleGetCategories(
+        getRequest("/api/analysis/categories?month=2026-12&bucket=Fixed%20Costs"),
+        db,
+        TEST_TOKEN,
+      );
+      assert.strictEqual(catRes.status, 200);
+      const catBody = (await catRes.json()) as CategoryBreakdownResponse;
+      assert.strictEqual(catBody.net_spend, 0.02);
+      assert.strictEqual(catBody.categories[0]?.net_spend, 0.02);
     } finally {
       sqlite.close();
     }

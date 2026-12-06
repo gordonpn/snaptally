@@ -1575,6 +1575,123 @@ describe("intakeForm Secondary Date Selection & Reset (Scenario 6)", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("refreshes an untouched date after local midnight on visibility and submit", async () => {
+    let now = new Date(2026, 2, 1, 23, 30, 0);
+    const form = intakeForm();
+    form.now = () => now;
+    form.resetDateToToday();
+    assert.strictEqual(form.date, "2026-03-01");
+    assert.strictEqual(form.dateEdited, false);
+
+    const listeners: Record<string, () => void> = {};
+    const page = {
+      visibilityState: "hidden",
+      documentElement: {
+        setAttribute(): void {},
+        removeAttribute(): void {},
+      },
+      addEventListener(type: string, listener: () => void): void {
+        listeners[`document:${type}`] = listener;
+      },
+    };
+    const win = {
+      addEventListener(type: string, listener: () => void): void {
+        listeners[`window:${type}`] = listener;
+      },
+    };
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      writable: true,
+      value: page,
+    });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: win,
+    });
+    form.init();
+    assert.strictEqual(typeof listeners["document:visibilitychange"], "function");
+
+    now = new Date(2026, 2, 2, 0, 5, 0);
+    listeners["document:visibilitychange"]?.();
+    assert.strictEqual(form.date, "2026-03-01");
+
+    page.visibilityState = "visible";
+    listeners["document:visibilitychange"]?.();
+    assert.strictEqual(form.date, "2026-03-02");
+    assert.strictEqual(form.isToday, true);
+
+    let posted = "";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, options?: RequestInit) => {
+      posted = JSON.parse(String(options?.body)).date as string;
+      return new Response(JSON.stringify({ ok: true, id: "tx-midnight" }), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      now = new Date(2026, 2, 3, 0, 5, 0);
+      form.amountCents = 100;
+      form.card = "Cash";
+      form.merchant = "Cafe";
+      assert.strictEqual(await submitAndSync(form), true);
+      assert.strictEqual(posted, "2026-03-03");
+      assert.strictEqual(form.dateEdited, false);
+      assert.strictEqual(form.date, "2026-03-03");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps a selected date across midnight, reload, and sync", async () => {
+    const selected = "2026-02-28";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("Offline");
+    };
+
+    try {
+      const form = intakeForm();
+      form.now = () => new Date(2026, 1, 28, 23, 50, 0);
+      form.resetDateToToday();
+      form.setDate(getTodayDate(form.now()));
+      form.now = () => new Date(2026, 2, 1, 0, 5, 0);
+      form.refreshUneditedDate();
+      assert.strictEqual(form.date, "2026-02-28");
+
+      form.setDate(selected);
+      form.amountCents = 250;
+      form.card = "Cash";
+      form.merchant = "7-Eleven";
+      assert.strictEqual(await form.submitTransaction(), true);
+      await form.syncTask;
+
+      const queued = await getOutbox();
+      assert.strictEqual(queued.length, 1);
+      assert.strictEqual(queued[0]?.date, selected);
+
+      let posted = "";
+      globalThis.fetch = (async (_url: unknown, options?: RequestInit) => {
+        posted = JSON.parse(String(options?.body)).date as string;
+        return new Response(JSON.stringify({ ok: true, id: "tx-kept" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch;
+
+      const reloaded = intakeForm();
+      reloaded.now = () => new Date(2026, 2, 1, 0, 5, 0);
+      reloaded.refreshUneditedDate();
+      await reloaded.syncPendingOutbox(true);
+      assert.strictEqual(posted, selected);
+      assert.strictEqual((await getOutbox()).length, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe("intakeForm Submission Validation and Error Handling", () => {
@@ -3372,13 +3489,14 @@ describe("Native Travel Currencies & FX Rate Intake (Issue #215)", () => {
     assert.strictEqual(form.formattedAmount, "$88.50");
   });
 
-  it("ignores unsupported currencies and never applies fx_rate to USD or CAD", () => {
+  it("ignores unsupported currencies, applies fx_rate to CAD, and never applies fx_rate to USD", () => {
     const form = intakeForm();
     form.setCurrency("EUR" as TransactionCurrency);
     assert.strictEqual(form.currency, "USD");
 
     form.applyBackgroundFxRates({ USD: 1.25, CAD: 0.72, TWD: 0.031, HKD: -1, VND: 0 });
-    assert.deepStrictEqual(form.fxRates, { TWD: 0.031 });
+    assert.deepStrictEqual(form.fxRates, { CAD: 0.72, TWD: 0.031 });
+    assert.strictEqual(form.isFxCurrency, false);
     assert.strictEqual(form.fxRate, null);
     assert.strictEqual(form.formattedUsdEquivalent, "");
 
@@ -3389,10 +3507,76 @@ describe("Native Travel Currencies & FX Rate Intake (Issue #215)", () => {
     assert.strictEqual(form.formattedUsdEquivalent, "");
 
     form.setCurrency("CAD");
-    assert.strictEqual(form.isFxCurrency, false);
-    assert.strictEqual(form.fxRate, null);
-    assert.strictEqual(form.usdEquivalent, null);
-    assert.strictEqual(form.formattedUsdEquivalent, "");
+    assert.strictEqual(form.isFxCurrency, true);
+    assert.strictEqual(form.fxRateInput, "0.72");
+    assert.strictEqual(form.fxRate, 0.72);
+    assert.strictEqual(form.usdEquivalent, 3.6);
+    assert.strictEqual(form.formattedUsdEquivalent, "$3.60");
+  });
+
+  it("caches and protects manual CAD fx_rate edits and saves null when unrated offline", async () => {
+    const mockStorage = new MockLocalStorage();
+    mockStorage.setItem(FX_RATES_STORAGE_KEY, JSON.stringify({ CAD: 0.72 }));
+    const originalLocalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      value: mockStorage,
+      writable: true,
+      configurable: true,
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("Offline");
+    };
+
+    try {
+      const form = intakeForm();
+      form.init();
+      form.setCurrency("CAD");
+      assert.strictEqual(form.isFxCurrency, true);
+      assert.strictEqual(form.fxRateInput, "0.72");
+
+      // Dirty manual edit survives background refresh while updating cache for future entries
+      form.updateFxRate("0.75");
+      assert.strictEqual(form.fxRateDirty, true);
+      await form.refreshFxRates(async () => ({ CAD: 0.74 }));
+      assert.strictEqual(form.fxRates.CAD, 0.74);
+      assert.strictEqual(form.fxRateInput, "0.75");
+      assert.strictEqual(form.fxRate, 0.75);
+
+      form.card = "Visa";
+      form.merchant = "Montreal Cafe";
+      form.pressDigit(1);
+      form.pressDigit(0);
+      form.pressDigit(0);
+      form.pressDigit(0);
+      assert.strictEqual(await form.submitTransaction(), true);
+      await form.syncTask;
+
+      // Clearing the rate allows saving unrated CAD offline with fx_rate: null
+      form.updateFxRate("");
+      form.card = "Checking";
+      form.merchant = "STM Metro";
+      form.pressDigit(3);
+      form.pressDigit(7);
+      form.pressDigit(5);
+      assert.strictEqual(await form.submitTransaction(), true);
+      await form.syncTask;
+
+      const items = await getOutbox();
+      assert.strictEqual(items.length, 2);
+      assert.strictEqual(items[0].currency, "CAD");
+      assert.strictEqual(items[0].fx_rate, 0.75);
+      assert.strictEqual(items[1].currency, "CAD");
+      assert.strictEqual(items[1].fx_rate, null);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: originalLocalStorage,
+        writable: true,
+        configurable: true,
+      });
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("saves native cash in 0ms offline when cached fx_rate is null without fabricating USD", async () => {
