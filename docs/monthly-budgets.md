@@ -50,15 +50,17 @@ amounts explicitly; do not copy zero-value demo rows into an active month.
 - Targets use USD reporting amounts. This table has no currency dimension.
   Transactions keep the currency they were entered in: `USD`, `CAD`, `TWD`,
   `HKD`, or `VND`. Monthly and category queries count `USD` rows as entered.
-  `TWD`, `HKD`, and `VND` count only when `fx_rate` is present. `fx_rate` is
-  USD per 1 native unit. `CAD` rows and foreign rows with a null `fx_rate` stay
-  excluded. Analysis does not convert `CAD` and does not add raw native amounts
-  into the USD totals. See `queries/aggregate_monthly_buckets.sql`,
+  `CAD`, `TWD`, `HKD`, and `VND` count only when `fx_rate` is present. `fx_rate`
+  is USD per 1 native unit. A null `fx_rate` stays excluded. Analysis does not
+  add raw native amounts into the USD totals. See
+  `queries/aggregate_monthly_buckets.sql` and
   `queries/aggregate_category_breakdown.sql` for the monthly and category
   analysis endpoints. The transactions response's `month_summary` uses
   `queries/select_month_summary.sql`, which also excludes Income.
+  All three queries exclude the Property bucket.
   Longitudinal windows remain #264.
-  Ring-fenced `Property / CAD` rails remain #63 and are not a CAD conversion.
+  Checking and e-Transfer rails remain #63. Excluding the Property bucket is
+  not the same as converting CAD, and a CAD row with a null `fx_rate` stays out.
 - `src/config/budget-profile.ts` defines the four-bucket analysis profile, derived
   from intake. `toAnalysisCategory` maps `Savings -> Investments` transactions to
   `Investments -> Investments` without mutating stored rows. Other recognized
@@ -90,6 +92,8 @@ if (!isMonthlyBudgetTarget(target)) throw new Error("Invalid monthly budget targ
 - This schema does not add a budget CRUD API, alerts, or UI. Shipped monthly and
   category aggregation is `GET /api/analysis/monthly` and
   `GET /api/analysis/categories` (closed #42), including the Guilt-Free pacing
-  described above. Those handlers do not convert `CAD`. Longitudinal windows,
-  ring-fence exclusions, and anomaly flags are #264. Home Overview remains #44,
+  described above. Those handlers count `USD` as entered and convert `CAD`,
+  `TWD`, `HKD`, and `VND` only when `fx_rate` is present. They exclude the
+  Property bucket. Longitudinal windows and anomaly flags remain #264.
+  Home Overview remains #44,
   and alerting remains #36.
