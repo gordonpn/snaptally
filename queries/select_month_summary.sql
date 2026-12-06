@@ -1,5 +1,5 @@
 -- Computes USD-equivalent expense net spend and count for a specified calendar month (YYYY-MM).
--- Includes USD rows as-is and foreign-currency rows (CAD, TWD, HKD, VND) when fx_rate is present; unrated rows (fx_rate IS NULL) are excluded.
+-- Excludes Income and ring-fenced Property rows, and unrated foreign-currency rows (fx_rate IS NULL).
 SELECT
     ROUND(
         COALESCE(
@@ -19,7 +19,7 @@ SELECT
 FROM transactions
 WHERE date >= ?1 || '-01'
   AND date <= ?1 || '-31'
-  AND parent_bucket != 'Income'
+  AND parent_bucket NOT IN ('Income', 'Property')
   AND (
     currency = 'USD'
     OR (currency IN ('CAD', 'TWD', 'HKD', 'VND') AND fx_rate IS NOT NULL)

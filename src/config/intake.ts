@@ -140,9 +140,6 @@ export function convertToUsd(
   if (currency === "USD") {
     return roundHalfAwayFromZero(amount, 2);
   }
-  if (!isFxConvertedCurrency(currency)) {
-    return null;
-  }
   if (typeof fxRate !== "number" || !Number.isFinite(fxRate) || fxRate <= 0) {
     return null;
   }

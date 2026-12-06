@@ -458,4 +458,115 @@ describe("Preview Mock Mode", () => {
       null,
     );
   });
+
+  it("rejects invalid currency and reimbursement payloads in POST", async () => {
+    localStorage.setItem(PREVIEW_TRANSACTIONS_KEY, JSON.stringify([]));
+    const basePayload = {
+      date: "2026-12-06",
+      card: "Visa",
+      parent_bucket: "Guilt-Free",
+      subcategory: "Dining",
+      merchant: "Cafe",
+      gross_amount: 50,
+    };
+
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      { ...basePayload, currency: "EUR" },
+      { ...basePayload, currency: "USDO" },
+      { ...basePayload, currency: "   " },
+      { ...basePayload, currency: 123 },
+      { ...basePayload, reimbursement: -1 },
+      { ...basePayload, reimbursement: "10" },
+      { ...basePayload, reimbursement: 60 },
+      { ...basePayload, gross_amount: -20, reimbursement: 5 },
+      { ...basePayload, currency: "TWD", gross_amount: 500, reimbursement: 1.5 },
+    ];
+
+    for (const payload of invalidPayloads) {
+      const res = await handlePreviewApiRequest(
+        new URL("https://preview.pages.dev/api/transactions"),
+        { method: "POST", body: JSON.stringify(payload) },
+      );
+      assert.strictEqual(res.status, 400);
+    }
+  });
+
+  it("skips pre-stored unsupported currency and Property rows in month_summary", async () => {
+    const month = "2026-12";
+    const date = `${month}-06`;
+    localStorage.setItem(
+      PREVIEW_TRANSACTIONS_KEY,
+      JSON.stringify([
+        {
+          id: "pre-usd",
+          date,
+          card: "Visa",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Dining",
+          merchant: "Bistro",
+          gross_amount: 25,
+          reimbursement: 0,
+          net_spend: 25,
+          currency: "USD",
+          created_at: `${date}T10:00:00.000Z`,
+        },
+        {
+          id: "pre-unsupported-eur",
+          date,
+          card: "Visa",
+          parent_bucket: "Guilt-Free",
+          subcategory: "Dining",
+          merchant: "Paris Cafe",
+          gross_amount: 40,
+          reimbursement: 0,
+          net_spend: 40,
+          currency: "EUR",
+          fx_rate: 1.1,
+          created_at: `${date}T11:00:00.000Z`,
+        },
+        {
+          id: "pre-property-cad-rated",
+          date,
+          card: "Checking",
+          parent_bucket: "Property",
+          subcategory: "Mortgage",
+          merchant: "Lender",
+          gross_amount: 1500,
+          reimbursement: 0,
+          net_spend: 1500,
+          currency: "CAD",
+          fx_rate: 0.72,
+          created_at: `${date}T12:00:00.000Z`,
+        },
+        {
+          id: "pre-property-usd",
+          date,
+          card: "Checking",
+          parent_bucket: "Property",
+          subcategory: "Maintenance",
+          merchant: "Plumber",
+          gross_amount: 200,
+          reimbursement: 0,
+          net_spend: 200,
+          currency: "USD",
+          created_at: `${date}T13:00:00.000Z`,
+        },
+      ]),
+    );
+
+    const getRes = await handlePreviewApiRequest(
+      new URL(`https://preview.pages.dev/api/transactions?month=${month}`),
+    );
+    assert.strictEqual(getRes.status, 200);
+    const body = (await getRes.json()) as {
+      transactions: Array<{ id: string }>;
+      month_summary: { month: string; net_spend: number; total_count: number };
+    };
+    assert.strictEqual(body.transactions.length, 4);
+    assert.deepStrictEqual(body.month_summary, {
+      month,
+      net_spend: 25,
+      total_count: 1,
+    });
+  });
 });

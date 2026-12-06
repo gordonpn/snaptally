@@ -477,7 +477,11 @@ export async function handlePreviewApiRequest(url: URL, init?: RequestInit): Pro
     let monthNetSpend = 0;
     let monthCount = 0;
     for (const tx of all) {
-      if (!tx.date.startsWith(targetMonth) || tx.parent_bucket === "Income") {
+      if (
+        !tx.date.startsWith(targetMonth) ||
+        tx.parent_bucket === "Income" ||
+        tx.parent_bucket === "Property"
+      ) {
         continue;
       }
       const upper = (tx.currency ?? "USD").trim().toUpperCase();

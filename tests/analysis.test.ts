@@ -17,6 +17,7 @@ import {
   roundCents,
 } from "../functions/api/analysis-helpers.ts";
 import { logger } from "../functions/api/logger.ts";
+import aggregateCategoryBreakdownQuery from "../queries/aggregate_category_breakdown.sql";
 import insertTransactionQuery from "../queries/insert_transaction.sql";
 import { createTestDatabase } from "./helpers/db.ts";
 
@@ -273,6 +274,23 @@ describe("GET /api/analysis/monthly", () => {
         gross_amount: 100,
         currency: "CAD",
         fx_rate: 0.72,
+      });
+      // Ring-fenced Property rows (USD and rated CAD) must stay excluded from totals and unrecognized categories
+      insertTx(sqlite, {
+        id: "tx-property-cad-rated",
+        date: "2026-09-19",
+        parent_bucket: "Property",
+        subcategory: "Mortgage",
+        gross_amount: 1500,
+        currency: "CAD",
+        fx_rate: 0.72,
+      });
+      insertTx(sqlite, {
+        id: "tx-property-usd",
+        date: "2026-09-20",
+        parent_bucket: "Property",
+        subcategory: "Maintenance",
+        gross_amount: 300,
       });
       // Adjacent month transactions: must be excluded
       insertTx(sqlite, {
@@ -580,6 +598,16 @@ describe("GET /api/analysis/categories", () => {
         currency: "CAD",
         fx_rate: 0.72,
       });
+      // Ring-fenced Property row with rated CAD stays excluded from breakdown queries
+      insertTx(sqlite, {
+        id: "tx-property-cad-rated",
+        date: "2026-09-08",
+        parent_bucket: "Property",
+        subcategory: "Mortgage",
+        gross_amount: 1500,
+        currency: "CAD",
+        fx_rate: 0.72,
+      });
       // Savings -> Investments & Savings -> Emergency Fund
       insertTx(sqlite, {
         id: "tx-sav-inv",
@@ -720,6 +748,21 @@ describe("GET /api/analysis/categories", () => {
           transaction_count: 1,
         },
       ]);
+
+      // Property rows are excluded at SQL level even when querying all buckets or Property directly
+      const allBucketRows = sqlite
+        .prepare(aggregateCategoryBreakdownQuery)
+        .all("2026-09", null) as Array<{
+        parent_bucket: string;
+      }>;
+      assert.strictEqual(
+        allBucketRows.some((row) => row.parent_bucket === "Property"),
+        false,
+      );
+      const propertyRows = sqlite
+        .prepare(aggregateCategoryBreakdownQuery)
+        .all("2026-09", "Property") as Array<{ parent_bucket: string }>;
+      assert.deepStrictEqual(propertyRows, []);
     } finally {
       sqlite.close();
     }

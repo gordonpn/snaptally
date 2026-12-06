@@ -1,4 +1,4 @@
--- Aggregates USD and converted foreign-currency (CAD, TWD, HKD, VND) subcategory net spend and counts for a calendar month (YYYY-MM) when fx_rate is present; unrated rows (fx_rate IS NULL) are excluded.
+-- Aggregates USD and converted foreign-currency (CAD, TWD, HKD, VND) subcategory net spend and counts for a calendar month (YYYY-MM) when fx_rate is present; unrated rows (fx_rate IS NULL) and ring-fenced Property rows are excluded regardless of currency.
 -- Includes Savings -> Investments rows when querying the Investments analysis bucket.
 SELECT
     parent_bucket,
@@ -21,6 +21,7 @@ SELECT
 FROM transactions
 WHERE date >= ?1 || '-01'
   AND date <= ?1 || '-31'
+  AND parent_bucket != 'Property'
   AND (
     currency = 'USD'
     OR (currency IN ('CAD', 'TWD', 'HKD', 'VND') AND fx_rate IS NOT NULL)

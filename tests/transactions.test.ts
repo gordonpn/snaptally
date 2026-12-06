@@ -2001,7 +2001,7 @@ describe("Recent Transactions SQLite Query Integration", () => {
 });
 
 describe("Paginated Transactions SQLite Query Integration", () => {
-  it("excludes income and unrated CAD from monthly expenses while converting rated CAD and retaining credits", () => {
+  it("excludes income, Property, and unrated CAD from monthly expenses while converting rated CAD and retaining credits", () => {
     const db = createTestDatabase();
     try {
       const insert = db.prepare(insertTransactionQuery);
@@ -2013,6 +2013,8 @@ describe("Paginated Transactions SQLite Query Integration", () => {
         ["other-income", "2026-12-20", "Income", 100, 0, "USD", null],
         ["cad-unrated", "2026-12-15", "Fixed Costs", 200, 0, "CAD", null],
         ["cad-rated", "2026-12-16", "Fixed Costs", 100, 0, "CAD", 0.72],
+        ["property-cad-rated", "2026-12-17", "Property", 500, 0, "CAD", 0.72],
+        ["property-usd", "2026-12-18", "Property", 250, 0, "USD", null],
         ["previous-month", "2026-11-30", "Fixed Costs", 300, 0, "USD", null],
         ["next-year", "2027-01-01", "Fixed Costs", 400, 0, "USD", null],
         ["income-only", "2026-02-28", "Income", 5000, 0, "USD", null],
