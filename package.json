@@ -34,6 +34,6 @@
     "wrangler": "^4.168.0"
   },
   "dependencies": {
-    "alpinejs": "^3.17.5"
+    "alpinejs": "^3.17.6"
   }
 }
