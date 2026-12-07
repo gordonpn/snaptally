@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -62,7 +62,7 @@ describe("CAD FX backfill pure helpers", () => {
     const parsed = parseBocValetObservations({
       observations: [
         { d: "2023-06-16", FXCADUSD: { v: "0.7573" } },
-        { d: "2023-06-15", FXCADUSD: { v: "0.7524" } },
+        { d: "2023-06-15", FXCADUSD: { v: 0.7524 } },
       ],
     });
     assert.deepEqual(parsed, [
@@ -570,6 +570,44 @@ describe("CAD FX backfill integration with SQLite schema 0009", () => {
         /Invalid audit artifact runId/,
       );
     }
+
+    // Rename failure removes temporary file and preserves failure.
+    mkdirSync(join(dir, "cad-fx-rename-fail.json"));
+    assert.throws(() => writeCadFxAuditArtifact(dir, makeArtifact("rename-fail", 1)));
+    assert.deepEqual(
+      readdirSync(dir).filter((entry) => entry.endsWith(".tmp")),
+      [],
+    );
+  });
+
+  it("rejects invalid maxEligibleDate and invalid database dates", async (t) => {
+    const artifactsDir = createTempDir(t);
+    const badDateClient: CadFxDatabaseClient = {
+      target: "memory",
+      queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
+      queryUnratedCadDates: async () => [{ date: "not-a-date", rowCount: 1 }],
+      queryUnratedCadCount: async () => 1,
+      executeBatch: async () => ({ success: true, stdout: "ok" }),
+    };
+
+    await assert.rejects(
+      runCadFxBackfill({
+        client: badDateClient,
+        dryRun: true,
+        artifactsDir,
+        maxEligibleDate: "2023-02-29",
+      }),
+      /Invalid maxEligibleDate/,
+    );
+    await assert.rejects(
+      runCadFxBackfill({
+        client: badDateClient,
+        dryRun: true,
+        artifactsDir,
+        maxEligibleDate: "2026-12-05",
+      }),
+      /Invalid transaction date/,
+    );
   });
 
   it("skips today and future dates while allowing completed weekend carry-forward", async (t) => {
@@ -842,5 +880,23 @@ describe("WranglerCadFxDatabaseClient and CLI parsing", () => {
         ),
     });
     assert.equal(incompleteExit, 1);
+
+    logs.length = 0;
+    const futureOnlyClient: CadFxDatabaseClient = {
+      target: "local",
+      queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
+      queryUnratedCadDates: async () => [{ date: "2099-01-01", rowCount: 2 }],
+      queryUnratedCadCount: async () => 2,
+      executeBatch: async () => ({ success: true, stdout: "ok" }),
+    };
+    const skippedExit = await runCadFxCli(
+      ["--dry-run", "--local", "--artifacts-dir", artifactsDir],
+      {
+        clientFactory: () => futureOnlyClient,
+        log: (m) => logs.push(m),
+      },
+    );
+    assert.equal(skippedExit, 0);
+    assert.ok(logs.some((line) => line.includes("Skipped (> cutoff)")));
   });
 });

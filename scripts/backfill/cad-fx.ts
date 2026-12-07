@@ -113,15 +113,12 @@ export function isIsoDate(value: string): boolean {
 
 /** Shifts a validated YYYY-MM-DD calendar date by deltaDays in UTC. */
 export function shiftIsoDate(isoDate: string, deltaDays: number): string {
-  if (!isIsoDate(isoDate)) {
+  const match = ISO_DATE_PATTERN.exec(isoDate);
+  if (!match || !isIsoDate(isoDate)) {
     throw new Error(`Invalid ISO calendar date: ${isoDate}`);
   }
   if (!Number.isInteger(deltaDays)) {
     throw new Error(`deltaDays must be an integer, received ${deltaDays}`);
-  }
-  const match = ISO_DATE_PATTERN.exec(isoDate);
-  if (!match) {
-    throw new Error(`Invalid ISO calendar date: ${isoDate}`);
   }
   const shifted = new Date(
     Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + deltaDays),
@@ -312,7 +309,8 @@ export function writeCadFxAuditArtifact(
   }
   const resolvedDir = resolve(artifactsDir);
   const artifactPath = resolve(resolvedDir, `cad-fx-${artifact.runId}.json`);
-  if (!artifactPath.startsWith(`${resolvedDir}${sep}`)) {
+  const dirPrefix = resolvedDir.endsWith(sep) ? resolvedDir : `${resolvedDir}${sep}`;
+  if (!artifactPath.startsWith(dirPrefix)) {
     throw new Error(`Artifact path escapes directory bounds: ${artifactPath}`);
   }
 
