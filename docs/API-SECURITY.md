@@ -4,8 +4,14 @@
 requests with absent or inaccurate `Content-Length`. Oversized payloads return
 413. ID, merchant, and card fields have raw string limits of 128, 200, and 100
 characters. Category fields have 64-character limits and must match the intake
-configuration. Currency is USD or CAD (case insensitive), defaulting to USD.
-Gross amounts must be finite, nonzero, and at most 1,000,000 in magnitude.
+configuration. Currency is USD, CAD, TWD, HKD, or VND (case insensitive), defaulting to USD.
+Gross amounts must be finite and nonzero. USD, CAD, and HKD amounts are at most
+1,000,000 in magnitude. TWD and VND gross amounts and reimbursements must be
+integers and are at most 100,000,000 in magnitude. An optional `fx_rate` (USD per
+1 native unit) is accepted for CAD, TWD, HKD, and VND. Omitting it stores null.
+A supplied rate must be positive and finite. The API rejects a rate if the
+converted USD gross amount or its scaling for cent rounding overflows. A rate
+on USD is rejected.
 Bounded negative expense credits are the permanent transaction contract. Record a
 refund or linked reward as a separate negative expense on its credit date in the
 original expense category, preserving the purchase row. Negative Income is rejected.

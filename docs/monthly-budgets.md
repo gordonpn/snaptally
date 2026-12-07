@@ -47,11 +47,22 @@ amounts explicitly; do not copy zero-value demo rows into an active month.
 
 ## Contracts for downstream analysis
 
-- Targets use USD reporting amounts. This initial table has no currency dimension.
-  Transactions retain their original USD or CAD currency. Aggregation in #42 must
-  filter to USD or use an explicit, documented CAD-to-USD conversion before
-  comparing spend with these targets. Never sum raw USD and CAD values together.
-  Currency normalization remains part of #63.
+- Targets use USD reporting amounts. This table has no currency dimension.
+  Transactions keep the currency they were entered in: `USD`, `CAD`, `TWD`,
+  `HKD`, or `VND`. Monthly and category queries count `USD` rows as entered.
+  `CAD`, `TWD`, `HKD`, and `VND` count only when `fx_rate` is present. `fx_rate`
+  is USD per 1 native unit. A `CAD`, `TWD`, `HKD`, or `VND` row with a null
+  `fx_rate` stays excluded. `USD` rows count as entered and store a null rate.
+  Analysis does not
+  add raw native amounts into the USD totals. See
+  `queries/aggregate_monthly_buckets.sql` and
+  `queries/aggregate_category_breakdown.sql` for the monthly and category
+  analysis endpoints. The transactions response's `month_summary` uses
+  `queries/select_month_summary.sql`, which also excludes Income.
+  All three queries exclude the Property bucket.
+  Longitudinal windows remain #264.
+  Checking and e-Transfer rails remain #63. Excluding the Property bucket is
+  not the same as converting CAD, and a CAD row with a null `fx_rate` stays out.
 - `src/config/budget-profile.ts` defines the four-bucket analysis profile, derived
   from intake. `toAnalysisCategory` maps `Savings -> Investments` transactions to
   `Investments -> Investments` without mutating stored rows. Other recognized
@@ -80,5 +91,11 @@ if (!isMonthlyBudgetTarget(target)) throw new Error("Invalid monthly budget targ
 // Persist target with an application-generated ID through a parameterized writer.
 ```
 
-- No budget CRUD API, pacing computation, alerts, FX conversion, or UI is included
-  here. This schema is the foundation for #42, #44, and #36.
+- This schema does not add a budget CRUD API, alerts, or UI. Shipped monthly and
+  category aggregation is `GET /api/analysis/monthly` and
+  `GET /api/analysis/categories` (closed #42), including the Guilt-Free pacing
+  described above. Those handlers count `USD` as entered and convert `CAD`,
+  `TWD`, `HKD`, and `VND` only when `fx_rate` is present. They exclude the
+  Property bucket. Longitudinal windows and anomaly flags remain #264.
+  Home Overview remains #44,
+  and alerting remains #36.
