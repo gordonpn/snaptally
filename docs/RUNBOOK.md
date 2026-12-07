@@ -614,6 +614,29 @@ pnpm wrangler d1 execute budget-db --local \
   --command "DELETE FROM transactions WHERE user_id = 'usr_default' AND card = 'Historical';"
 ```
 
+### 8.7 Historical CAD FX Rate Backfill
+
+Use `scripts/backfill-cad-fx.ts` to populate `fx_rate` (USD per 1 CAD) on historical unrated `CAD` rows (`WHERE currency = 'CAD' AND fx_rate IS NULL`) using Bank of Canada `FXCADUSD` daily observations. Weekend and holiday transaction dates carry forward the nearest prior published business-day rate.
+
+1. Confirm `0009_allow_fx_rate_on_cad.sql` is applied on the target D1 database before running writes.
+2. Before any `--remote` write, create a production snapshot with `just db-backup-remote`.
+3. Run `--dry-run` first, execute updates, and verify zero unrated `CAD` rows remain:
+
+```bash
+# Local preview and apply
+just backfill-cad-fx-dry-run
+just backfill-cad-fx-local
+
+# Production backup, preview, apply, and verify
+just db-backup-remote
+node scripts/backfill-cad-fx.ts --dry-run --remote
+node scripts/backfill-cad-fx.ts --remote --yes
+pnpm wrangler d1 execute budget-db --remote \
+  --command "SELECT COUNT(*) AS unrated_cad FROM transactions WHERE currency = 'CAD' AND fx_rate IS NULL;"
+```
+
+Each run writes a sanitized date-to-rate audit JSON file in `.backfill-runs/` (`cad-fx-<runId>.json`, mode `0600`) containing only dates, row counts, and assigned rates without transaction IDs, merchants, cards, or amounts. Repeat runs are idempotent because rows with non-null `fx_rate` and `USD` rows are never modified.
+
 ## 9. Client Sync Status
 
 The header pending and failed badges open the local Sync Status drawer. Pending

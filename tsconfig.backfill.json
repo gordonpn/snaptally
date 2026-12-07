@@ -3,5 +3,10 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  "include": ["scripts/backfill.ts", "scripts/backfill/**/*.ts", "tests/backfill*.test.ts"]
+  "include": [
+    "scripts/backfill.ts",
+    "scripts/backfill-cad-fx.ts",
+    "scripts/backfill/**/*.ts",
+    "tests/backfill*.test.ts"
+  ]
 }

@@ -1,0 +1,659 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, it, type TestContext } from "node:test";
+import {
+  BOC_VALET_FXCADUSD_URL,
+  buildBocValetUrl,
+  buildCadFxUpdateStatements,
+  type CadFxDatabaseClient,
+  fetchBocCadUsdRates,
+  isIsoDate,
+  MemoryCadFxDatabaseClient,
+  mapDatesToRates,
+  parseBocValetObservations,
+  REQUIRED_CAD_FX_MIGRATION,
+  runCadFxBackfill,
+  shiftIsoDate,
+  WranglerCadFxDatabaseClient,
+  writeCadFxAuditArtifact,
+} from "../scripts/backfill/cad-fx.ts";
+import { formatCadFxHelp, parseCadFxCliArgs, runCadFxCli } from "../scripts/backfill-cad-fx.ts";
+import { createTestDatabase } from "./helpers/db.ts";
+
+const SELECT_MONTH_SUMMARY_SQL = readFileSync(
+  resolve(import.meta.dirname, "../queries/select_month_summary.sql"),
+  "utf-8",
+);
+
+function createTempDir(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "snaptally-cad-fx-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+describe("CAD FX backfill pure helpers", () => {
+  it("validates ISO calendar dates and rejects invalid calendar dates", () => {
+    assert.equal(isIsoDate("2024-02-29"), true);
+    assert.equal(isIsoDate("2023-02-29"), false);
+    assert.equal(isIsoDate("2026-04-31"), false);
+    assert.equal(isIsoDate("2026-12-03"), true);
+    assert.equal(isIsoDate("2026/12/03"), false);
+  });
+
+  it("shifts UTC calendar dates accurately across month boundaries", () => {
+    assert.equal(shiftIsoDate("2023-06-16", -14), "2023-06-02");
+    assert.equal(shiftIsoDate("2024-03-01", -1), "2024-02-29");
+    assert.throws(() => shiftIsoDate("2023-02-29", -1), /Invalid ISO calendar date/);
+    assert.throws(() => shiftIsoDate("2023-06-16", 1.5), /must be an integer/);
+  });
+
+  it("builds and validates Bank of Canada Valet API URLs", () => {
+    assert.equal(
+      buildBocValetUrl("2023-06-02", "2026-12-03"),
+      `${BOC_VALET_FXCADUSD_URL}?start_date=2023-06-02&end_date=2026-12-03`,
+    );
+    assert.throws(() => buildBocValetUrl("2023-02-29", "2023-06-02"), /Invalid Valet/);
+    assert.throws(() => buildBocValetUrl("2023-06-05", "2023-06-01"), /cannot follow endDate/);
+  });
+
+  it("parses valid Valet observations sorted by date and rejects invalid payloads", () => {
+    const parsed = parseBocValetObservations({
+      observations: [
+        { d: "2023-06-16", FXCADUSD: { v: "0.7573" } },
+        { d: "2023-06-15", FXCADUSD: { v: "0.7524" } },
+      ],
+    });
+    assert.deepEqual(parsed, [
+      { date: "2023-06-15", rate: 0.7524 },
+      { date: "2023-06-16", rate: 0.7573 },
+    ]);
+
+    assert.throws(() => parseBocValetObservations(null), /missing observations/);
+    assert.throws(
+      () => parseBocValetObservations({ observations: [] }),
+      /zero FXCADUSD observations/,
+    );
+    assert.throws(
+      () => parseBocValetObservations({ observations: ["bad"] }),
+      /Malformed Bank of Canada/,
+    );
+    assert.throws(
+      () =>
+        parseBocValetObservations({ observations: [{ d: "2023-02-30", FXCADUSD: { v: "0.75" } }] }),
+      /Invalid Bank of Canada observation date/,
+    );
+    assert.throws(
+      () => parseBocValetObservations({ observations: [{ d: "2023-06-16" }] }),
+      /Missing FXCADUSD value/,
+    );
+    assert.throws(
+      () =>
+        parseBocValetObservations({
+          observations: [{ d: "2023-06-16", FXCADUSD: { v: "0" } }],
+        }),
+      /Invalid FXCADUSD rate/,
+    );
+    assert.throws(
+      () =>
+        parseBocValetObservations({
+          observations: [{ d: "2023-06-16", FXCADUSD: { v: "11" } }],
+        }),
+      /Invalid FXCADUSD rate/,
+    );
+  });
+
+  it("fetches Valet observations and surfaces HTTP failures", async () => {
+    const okFetch: typeof fetch = async (input) => {
+      assert.equal(
+        String(input),
+        `${BOC_VALET_FXCADUSD_URL}?start_date=2023-06-02&end_date=2023-06-16`,
+      );
+      return new Response(
+        JSON.stringify({
+          observations: [{ d: "2023-06-16", FXCADUSD: { v: "0.7573" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const result = await fetchBocCadUsdRates("2023-06-02", "2023-06-16", okFetch);
+    assert.deepEqual(result.observations, [{ date: "2023-06-16", rate: 0.7573 }]);
+
+    const errorFetch: typeof fetch = async () =>
+      new Response("upstream error", { status: 503, statusText: "Service Unavailable" });
+    await assert.rejects(
+      fetchBocCadUsdRates("2023-06-02", "2023-06-16", errorFetch),
+      /503 Service Unavailable/,
+    );
+  });
+
+  it("maps exact business days and carries forward prior rates across weekends and holidays", () => {
+    const mappings = mapDatesToRates(
+      [
+        { date: "2025-12-24", rowCount: 1 },
+        { date: "2025-12-25", rowCount: 2 },
+        { date: "2025-12-27", rowCount: 1 },
+        { date: "2025-12-28", rowCount: 3 },
+        { date: "2025-12-29", rowCount: 1 },
+      ],
+      [
+        { date: "2025-12-24", rate: 0.7285 },
+        { date: "2025-12-29", rate: 0.7299 },
+      ],
+    );
+
+    assert.deepEqual(mappings, [
+      {
+        date: "2025-12-24",
+        rateDate: "2025-12-24",
+        fxRate: 0.7285,
+        carriedForward: false,
+        rowCount: 1,
+      },
+      {
+        date: "2025-12-25",
+        rateDate: "2025-12-24",
+        fxRate: 0.7285,
+        carriedForward: true,
+        rowCount: 2,
+      },
+      {
+        date: "2025-12-27",
+        rateDate: "2025-12-24",
+        fxRate: 0.7285,
+        carriedForward: true,
+        rowCount: 1,
+      },
+      {
+        date: "2025-12-28",
+        rateDate: "2025-12-24",
+        fxRate: 0.7285,
+        carriedForward: true,
+        rowCount: 3,
+      },
+      {
+        date: "2025-12-29",
+        rateDate: "2025-12-29",
+        fxRate: 0.7299,
+        carriedForward: false,
+        rowCount: 1,
+      },
+    ]);
+
+    assert.deepEqual(mapDatesToRates([], [{ date: "2025-12-24", rate: 0.7285 }]), []);
+    assert.throws(() => mapDatesToRates([{ date: "2025-12-24", rowCount: 1 }], []), /without FX/);
+    assert.throws(
+      () =>
+        mapDatesToRates(
+          [{ date: "2023-05-31", rowCount: 1 }],
+          [{ date: "2023-06-01", rate: 0.7417 }],
+        ),
+      /No published CAD\/USD rate on or before 2023-05-31/,
+    );
+    assert.throws(
+      () =>
+        mapDatesToRates(
+          [{ date: "2023-02-29", rowCount: 1 }],
+          [{ date: "2023-02-28", rate: 0.74 }],
+        ),
+      /Invalid transaction date/,
+    );
+    assert.throws(
+      () =>
+        mapDatesToRates(
+          [{ date: "2023-06-16", rowCount: 0 }],
+          [{ date: "2023-06-16", rate: 0.75 }],
+        ),
+      /Invalid row count/,
+    );
+    assert.throws(
+      () =>
+        mapDatesToRates([{ date: "2023-06-16", rowCount: 1 }], [{ date: "2023-06-16", rate: 15 }]),
+      /Invalid FX observation entry/,
+    );
+  });
+
+  it("builds idempotent WHERE currency = 'CAD' AND fx_rate IS NULL SQL statements", () => {
+    const sqls = buildCadFxUpdateStatements([
+      {
+        date: "2023-06-16",
+        rateDate: "2023-06-16",
+        fxRate: 0.7573,
+        carriedForward: false,
+        rowCount: 2,
+      },
+    ]);
+    assert.deepEqual(sqls, [
+      "UPDATE transactions SET fx_rate = 0.7573 WHERE currency = 'CAD' AND fx_rate IS NULL AND date = '2023-06-16';",
+    ]);
+
+    assert.throws(
+      () =>
+        buildCadFxUpdateStatements([
+          {
+            date: "2023-02-29",
+            rateDate: "2023-02-28",
+            fxRate: 0.75,
+            carriedForward: true,
+            rowCount: 1,
+          },
+        ]),
+      /invalid date/,
+    );
+    assert.throws(
+      () =>
+        buildCadFxUpdateStatements([
+          {
+            date: "2023-06-16",
+            rateDate: "2023-06-16",
+            fxRate: -0.5,
+            carriedForward: false,
+            rowCount: 1,
+          },
+        ]),
+      /invalid fx_rate/,
+    );
+  });
+});
+
+describe("CAD FX backfill integration with SQLite schema 0009", () => {
+  it("previews with --dry-run, writes 0600 audit artifact, applies idempotently, and feeds USD totals", async (t) => {
+    const db = createTestDatabase();
+    t.after(() => db.close());
+
+    const artifactsDir = createTempDir(t);
+    const insertTx = db.prepare(`
+      INSERT INTO transactions (
+        id, user_id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+      ) VALUES (?, 'usr_default', ?, 'RBC', ?, ?, ?, ?, 0, ?, ?);
+    `);
+
+    // Unrated CAD rows across business day, Saturday, and holiday
+    insertTx.run(
+      "cad_unrated_1",
+      "2023-06-16",
+      "Guilt-Free",
+      "Dining",
+      "Bistro",
+      100.0,
+      "CAD",
+      null,
+    );
+    insertTx.run(
+      "cad_unrated_2",
+      "2023-06-17",
+      "Fixed Costs",
+      "Groceries",
+      "Metro",
+      50.0,
+      "CAD",
+      null,
+    );
+    insertTx.run(
+      "cad_unrated_3",
+      "2023-06-19",
+      "Guilt-Free",
+      "Coffee & Snacks",
+      "Cafe",
+      10.0,
+      "CAD",
+      null,
+    );
+    // Pre-rated CAD row that must remain untouched
+    insertTx.run(
+      "cad_rated_existing",
+      "2023-06-16",
+      "Savings",
+      "Travel Fund",
+      "Rail",
+      200.0,
+      "CAD",
+      0.72,
+    );
+    // USD row whose fx_rate must stay NULL
+    insertTx.run("usd_row", "2023-06-16", "Guilt-Free", "Dining", "Diner", 40.0, "USD", null);
+    // Rated TWD row that must remain untouched
+    insertTx.run(
+      "twd_row",
+      "2023-06-16",
+      "Guilt-Free",
+      "Dining",
+      "Night Market",
+      300,
+      "TWD",
+      0.032,
+    );
+
+    const client = new MemoryCadFxDatabaseClient(db);
+    let fetchCalls = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      fetchCalls += 1;
+      assert.ok(String(input).includes("start_date=2023-06-02"));
+      assert.ok(String(input).includes("end_date=2023-06-19"));
+      return new Response(
+        JSON.stringify({
+          observations: [
+            { d: "2023-06-15", FXCADUSD: { v: "0.7524" } },
+            { d: "2023-06-16", FXCADUSD: { v: "0.7573" } },
+            { d: "2023-06-19", FXCADUSD: { v: "0.7568" } },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const dryRunResult = await runCadFxBackfill({
+      client,
+      dryRun: true,
+      artifactsDir,
+      runId: "test-dry-run",
+      now: new Date("2026-12-06T12:00:00Z"),
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(dryRunResult.artifact.mode, "dry-run");
+    assert.equal(dryRunResult.artifact.summary.distinctDates, 3);
+    assert.equal(dryRunResult.artifact.summary.exactMatches, 2);
+    assert.equal(dryRunResult.artifact.summary.carriedForwardDates, 1);
+    assert.equal(dryRunResult.artifact.summary.unratedRowsBefore, 3);
+    assert.equal(dryRunResult.artifact.summary.unratedRowsAfter, 3);
+    assert.equal(dryRunResult.batchesExecuted, 0);
+
+    // Confirm file permissions and absence of sensitive fields
+    const mode = statSync(dryRunResult.artifactPath).mode & 0o777;
+    assert.equal(mode, 0o600);
+    const artifactRaw = readFileSync(dryRunResult.artifactPath, "utf-8");
+    assert.equal(artifactRaw.includes("Bistro"), false);
+    assert.equal(artifactRaw.includes("usr_default"), false);
+
+    // Wait-state check: DB still has 3 unrated rows after dry run
+    assert.equal(await client.queryUnratedCadCount(), 3);
+
+    // Apply run (using pre-existing unrated dates: 2023-06-16 (Fri), 2023-06-17 (Sat), 2023-06-19 (Mon))
+    // Insert a holiday row 2023-06-18 (Sun) so we test multiple carry-forwards
+    insertTx.run(
+      "cad_unrated_4",
+      "2023-06-18",
+      "Guilt-Free",
+      "Shopping",
+      "Shop",
+      20.0,
+      "CAD",
+      null,
+    );
+    const applyResult = await runCadFxBackfill({
+      client,
+      dryRun: false,
+      artifactsDir,
+      runId: "test-apply",
+      now: new Date("2026-12-06T12:05:00Z"),
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(fetchCalls, 2);
+    assert.equal(applyResult.artifact.mode, "apply");
+    assert.equal(applyResult.artifact.summary.distinctDates, 4);
+    assert.equal(applyResult.artifact.summary.exactMatches, 2);
+    assert.equal(applyResult.artifact.summary.carriedForwardDates, 2);
+    assert.equal(applyResult.artifact.summary.unratedRowsBefore, 4);
+    assert.equal(applyResult.artifact.summary.unratedRowsAfter, 0);
+    assert.equal(applyResult.batchesExecuted, 1);
+
+    const rows = (
+      db.prepare("SELECT id, currency, fx_rate FROM transactions ORDER BY id ASC;").all() as Array<{
+        id: string;
+        currency: string;
+        fx_rate: number | null;
+      }>
+    ).map((row) => ({ ...row }));
+    assert.deepEqual(rows, [
+      { id: "cad_rated_existing", currency: "CAD", fx_rate: 0.72 },
+      { id: "cad_unrated_1", currency: "CAD", fx_rate: 0.7573 },
+      { id: "cad_unrated_2", currency: "CAD", fx_rate: 0.7573 },
+      { id: "cad_unrated_3", currency: "CAD", fx_rate: 0.7568 },
+      { id: "cad_unrated_4", currency: "CAD", fx_rate: 0.7573 },
+      { id: "twd_row", currency: "TWD", fx_rate: 0.032 },
+      { id: "usd_row", currency: "USD", fx_rate: null },
+    ]);
+
+    // Check select_month_summary includes backfilled CAD USD values
+    const summaryRows = db.prepare(SELECT_MONTH_SUMMARY_SQL).all("2023-06") as Array<{
+      month_net_spend: number;
+      month_count: number;
+    }>;
+    // USD 40 + TWD 300*0.032 (9.60) + CAD 100*0.7573 (75.73) + 50*0.7573 (37.87) + 10*0.7568 (7.57) + 20*0.7573 (15.15) + 200*0.72 (144.00) = 329.92
+    assert.equal(summaryRows[0]?.month_net_spend, 329.92);
+    assert.equal(summaryRows[0]?.month_count, 7);
+
+    // Repeat run is a strict idempotent no-op without calling fetch
+    const repeatResult = await runCadFxBackfill({
+      client,
+      dryRun: false,
+      artifactsDir,
+      runId: "test-repeat",
+      fetchImpl: mockFetch,
+    });
+    assert.equal(fetchCalls, 2);
+    assert.equal(repeatResult.artifact.summary.unratedRowsBefore, 0);
+    assert.equal(repeatResult.artifact.summary.unratedRowsAfter, 0);
+    assert.equal(repeatResult.batchesExecuted, 0);
+  });
+
+  it("refuses apply when migration 0009 is not applied", async (t) => {
+    const db = createTestDatabase();
+    t.after(() => db.close());
+
+    // Downgrade trigger back to 0008 behavior in memory
+    db.exec(`
+      DROP TRIGGER validate_fx_rate_currency_update;
+      CREATE TRIGGER validate_fx_rate_currency_update
+      BEFORE UPDATE OF currency, fx_rate ON transactions
+      WHEN NEW.currency IN ('USD', 'CAD') AND NEW.fx_rate IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'USD and CAD transactions cannot have an fx_rate');
+      END;
+    `);
+    db.prepare(`
+      INSERT INTO transactions (
+        id, user_id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+      ) VALUES ('cad_blocked', 'usr_default', '2023-06-16', 'RBC', 'Guilt-Free', 'Dining', 'Bistro', 10.0, 0, 'CAD', NULL);
+    `).run();
+
+    const artifactsDir = createTempDir(t);
+    const client = new MemoryCadFxDatabaseClient(db);
+    await assert.rejects(
+      runCadFxBackfill({
+        client,
+        dryRun: false,
+        artifactsDir,
+        observations: [{ date: "2023-06-16", rate: 0.7573 }],
+      }),
+      new RegExp(REQUIRED_CAD_FX_MIGRATION),
+    );
+  });
+
+  it("reads d1_migrations table when present and chunks large batch executions", async (t) => {
+    const db = createTestDatabase();
+    t.after(() => db.close());
+    db.exec(
+      `CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+       INSERT INTO d1_migrations (name) VALUES ('0009_allow_fx_rate_on_cad.sql');`,
+    );
+
+    const client = new MemoryCadFxDatabaseClient(db);
+    assert.deepEqual(await client.queryMigrations(), ["0009_allow_fx_rate_on_cad.sql"]);
+    assert.deepEqual(await client.executeBatch([]), { success: true, stdout: "" });
+
+    const insert = db.prepare(`
+      INSERT INTO transactions (
+        id, user_id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+      ) VALUES (?, 'usr_default', ?, 'RBC', 'Guilt-Free', 'Dining', 'Cafe', 5.0, 0, 'CAD', NULL);
+    `);
+    const observations = [];
+    for (let index = 0; index < 55; index += 1) {
+      const day = shiftIsoDate("2024-01-01", index);
+      insert.run(`cad_${index}`, day);
+      observations.push({ date: day, rate: 0.74 });
+    }
+
+    const artifactsDir = createTempDir(t);
+    const result = await runCadFxBackfill({
+      client,
+      dryRun: false,
+      artifactsDir,
+      observations,
+    });
+    assert.equal(result.statementsPlanned, 55);
+    assert.equal(result.batchesExecuted, 2);
+    assert.equal(result.artifact.summary.unratedRowsAfter, 0);
+  });
+
+  it("writes audit artifacts atomically via writeCadFxAuditArtifact", (t) => {
+    const dir = createTempDir(t);
+    const path = writeCadFxAuditArtifact(dir, {
+      runId: "manual-check",
+      timestamp: "2026-12-06T00:00:00.000Z",
+      mode: "dry-run",
+      target: "memory",
+      source: {
+        provider: "bank_of_canada_valet",
+        series: "FXCADUSD",
+        url: null,
+        fetchStartDate: null,
+        fetchEndDate: null,
+        observationsLoaded: 0,
+      },
+      summary: {
+        distinctDates: 0,
+        exactMatches: 0,
+        carriedForwardDates: 0,
+        unratedRowsBefore: 0,
+        unratedRowsAfter: 0,
+        rowsTargeted: 0,
+        statementsPlanned: 0,
+        batchesExecuted: 0,
+        minFxRate: null,
+        maxFxRate: null,
+      },
+      mappings: [],
+    });
+    assert.equal(path, join(dir, "cad-fx-manual-check.json"));
+  });
+});
+
+describe("WranglerCadFxDatabaseClient and CLI parsing", () => {
+  it("executes read queries and cleans up temporary batch SQL files", async () => {
+    const commands: string[][] = [];
+    let observedTempFilePath = "";
+    const client = new WranglerCadFxDatabaseClient("remote", (cmd, args) => {
+      assert.equal(cmd, "pnpm");
+      commands.push([...args]);
+      if (args.includes("--file")) {
+        observedTempFilePath = args[args.indexOf("--file") + 1] ?? "";
+        assert.match(
+          readFileSync(observedTempFilePath, "utf-8"),
+          /UPDATE transactions SET fx_rate/,
+        );
+        return "ok";
+      }
+      const sql = args[args.length - 1] ?? "";
+      if (sql.includes("FROM d1_migrations")) {
+        return JSON.stringify([{ results: [{ name: REQUIRED_CAD_FX_MIGRATION }] }]);
+      }
+      if (sql.includes("GROUP BY date")) {
+        return JSON.stringify([{ results: [{ date: "2023-06-16", row_count: 2 }] }]);
+      }
+      return JSON.stringify([{ results: [{ count: 2 }] }]);
+    });
+
+    assert.deepEqual(await client.queryMigrations(), [REQUIRED_CAD_FX_MIGRATION]);
+    assert.deepEqual(await client.queryUnratedCadDates(), [{ date: "2023-06-16", rowCount: 2 }]);
+    assert.equal(await client.queryUnratedCadCount(), 2);
+    assert.deepEqual(await client.executeBatch([]), { success: true, stdout: "" });
+
+    const batchRes = await client.executeBatch([
+      "UPDATE transactions SET fx_rate = 0.7573 WHERE currency = 'CAD' AND fx_rate IS NULL AND date = '2023-06-16';",
+    ]);
+    assert.equal(batchRes.success, true);
+    assert.ok(observedTempFilePath.length > 0);
+    assert.throws(() => statSync(observedTempFilePath));
+    assert.equal(commands.length, 4);
+  });
+
+  it("validates CLI argument combinations safely", () => {
+    assert.equal(parseCadFxCliArgs(["--help"]).help, true);
+    assert.match(formatCadFxHelp(), /--dry-run/);
+
+    assert.deepEqual(parseCadFxCliArgs(["--dry-run"]), {
+      help: false,
+      dryRun: true,
+      target: "local",
+      yes: false,
+      artifactsDir: undefined,
+    });
+    assert.deepEqual(parseCadFxCliArgs(["--local", "--artifacts-dir", "/tmp/out"]), {
+      help: false,
+      dryRun: false,
+      target: "local",
+      yes: false,
+      artifactsDir: "/tmp/out",
+    });
+    assert.deepEqual(parseCadFxCliArgs(["--remote", "--dry-run"]), {
+      help: false,
+      dryRun: true,
+      target: "remote",
+      yes: false,
+      artifactsDir: undefined,
+    });
+    assert.deepEqual(parseCadFxCliArgs(["--remote", "--yes"]), {
+      help: false,
+      dryRun: false,
+      target: "remote",
+      yes: true,
+      artifactsDir: undefined,
+    });
+
+    assert.throws(() => parseCadFxCliArgs([]), /Specify --local or --remote/);
+    assert.throws(() => parseCadFxCliArgs(["--local", "--remote"]), /not both/);
+    assert.throws(() => parseCadFxCliArgs(["--remote"]), /require --yes/);
+    assert.throws(() => parseCadFxCliArgs(["extra"]), /Unexpected positional/);
+  });
+
+  it("runs CLI entrypoint for --help and injected client execution", async (t) => {
+    const db = createTestDatabase();
+    t.after(() => db.close());
+    db.prepare(`
+      INSERT INTO transactions (
+        id, user_id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+      ) VALUES ('cli_cad', 'usr_default', '2023-06-16', 'RBC', 'Guilt-Free', 'Dining', 'Bistro', 20, 0, 'CAD', NULL);
+    `).run();
+
+    const artifactsDir = createTempDir(t);
+    const logs: string[] = [];
+    const clientFactory = (target: "local" | "remote"): CadFxDatabaseClient => {
+      assert.equal(target, "local");
+      return new MemoryCadFxDatabaseClient(db);
+    };
+
+    const helpExit = await runCadFxCli(["--help"], { log: (m) => logs.push(m) });
+    assert.equal(helpExit, 0);
+    assert.match(logs[0] ?? "", /Usage: node scripts\/backfill-cad-fx\.ts/);
+
+    logs.length = 0;
+    const applyExit = await runCadFxCli(["--local", "--artifacts-dir", artifactsDir], {
+      clientFactory,
+      log: (m) => logs.push(m),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ observations: [{ d: "2023-06-16", FXCADUSD: { v: "0.7573" } }] }),
+          { status: 200 },
+        ),
+    });
+    assert.equal(applyExit, 0);
+    assert.ok(logs.some((line) => line.includes("Unrated rows after   : 0")));
+    assert.ok(logs.some((line) => line.includes("FX rate range        : 0.7573 .. 0.7573")));
+  });
+});
