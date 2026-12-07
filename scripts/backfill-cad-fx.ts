@@ -131,7 +131,7 @@ export async function runCadFxCli(
     );
   }
   log(`Unrated rows before  : ${summary.unratedRowsBefore}`);
-  log(`Unrated rows after   : ${summary.unratedRowsAfter}`);
+  log(`Unrated rows after   : ${summary.unratedRowsAfter ?? "unknown"}`);
   log(`Statements planned   : ${result.statementsPlanned}`);
   log(`Batches executed     : ${result.batchesExecuted}`);
   if (summary.minFxRate !== null && summary.maxFxRate !== null) {
@@ -139,7 +139,10 @@ export async function runCadFxCli(
   }
   log(`Audit artifact       : ${result.artifactPath}`);
 
-  if (!config.dryRun && summary.unratedRowsAfter > summary.skippedRows) {
+  if (
+    !config.dryRun &&
+    (summary.unratedRowsAfter === null || summary.unratedRowsAfter > summary.skippedRows)
+  ) {
     return 1;
   }
 

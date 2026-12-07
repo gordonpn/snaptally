@@ -56,7 +56,8 @@ export interface CadFxAuditArtifact {
     readonly skippedDatesCount: number;
     readonly skippedRows: number;
     readonly unratedRowsBefore: number;
-    readonly unratedRowsAfter: number;
+    readonly unratedRowsAfter: number | null;
+    readonly verificationStatus: "skipped" | "verified" | "incomplete";
     readonly rowsTargeted: number;
     readonly statementsPlanned: number;
     readonly batchesExecuted: number;
@@ -548,6 +549,7 @@ export async function runCadFxBackfill(
         skippedRows,
         unratedRowsBefore,
         unratedRowsAfter: unratedRowsBefore,
+        verificationStatus: "skipped",
         rowsTargeted: 0,
         statementsPlanned: 0,
         batchesExecuted: 0,
@@ -587,7 +589,8 @@ export async function runCadFxBackfill(
 
   const buildArtifact = (
     batchesExecuted: number,
-    unratedRowsAfter: number,
+    unratedRowsAfter: number | null,
+    verificationStatus: "skipped" | "verified" | "incomplete",
   ): CadFxAuditArtifact => ({
     runId,
     timestamp: now.toISOString(),
@@ -610,6 +613,7 @@ export async function runCadFxBackfill(
       skippedRows,
       unratedRowsBefore,
       unratedRowsAfter,
+      verificationStatus,
       rowsTargeted,
       statementsPlanned: statements.length,
       batchesExecuted,
@@ -621,6 +625,17 @@ export async function runCadFxBackfill(
   });
 
   let batchesExecuted = 0;
+  const persistIncompleteAudit = (remaining: number | null): void => {
+    try {
+      writeCadFxAuditArtifact(
+        artifactsDir,
+        buildArtifact(batchesExecuted, remaining, "incomplete"),
+      );
+    } catch {
+      // Keep the pre-batch artifact and surface the underlying failure.
+    }
+  };
+
   if (!options.dryRun) {
     const migrations = await options.client.queryMigrations();
     if (!migrations.includes(REQUIRED_CAD_FX_MIGRATION)) {
@@ -630,29 +645,43 @@ export async function runCadFxBackfill(
     }
 
     // Persist planned date-to-rate mappings before executing any database writes.
-    writeCadFxAuditArtifact(artifactsDir, buildArtifact(0, unratedRowsBefore));
+    writeCadFxAuditArtifact(artifactsDir, buildArtifact(0, unratedRowsBefore, "incomplete"));
 
     try {
       for (let index = 0; index < statements.length; index += CAD_FX_BATCH_SIZE) {
         const chunk = statements.slice(index, index + CAD_FX_BATCH_SIZE);
-        await options.client.executeBatch(chunk);
+        const batchResult = await options.client.executeBatch(chunk);
+        if (!batchResult.success) {
+          throw new Error(`CAD FX backfill batch ${batchesExecuted + 1} reported failure`);
+        }
         batchesExecuted += 1;
       }
     } catch (error: unknown) {
+      let remaining: number | null = null;
       try {
-        writeCadFxAuditArtifact(artifactsDir, buildArtifact(batchesExecuted, unratedRowsBefore));
+        remaining = await options.client.queryUnratedCadCount();
       } catch {
-        // Keep the pre-batch artifact and surface the underlying SQL batch failure.
+        remaining = null;
       }
+      persistIncompleteAudit(remaining);
       throw error;
     }
   }
 
-  const unratedRowsAfter = options.dryRun
-    ? unratedRowsBefore
-    : await options.client.queryUnratedCadCount();
+  let unratedRowsAfter: number;
+  if (options.dryRun) {
+    unratedRowsAfter = unratedRowsBefore;
+  } else {
+    try {
+      unratedRowsAfter = await options.client.queryUnratedCadCount();
+    } catch (error: unknown) {
+      persistIncompleteAudit(null);
+      throw error;
+    }
+  }
 
-  const artifact = buildArtifact(batchesExecuted, unratedRowsAfter);
+  const verificationStatus = options.dryRun ? "skipped" : "verified";
+  const artifact = buildArtifact(batchesExecuted, unratedRowsAfter, verificationStatus);
   const artifactPath = writeCadFxAuditArtifact(artifactsDir, artifact);
   return {
     artifact,

@@ -544,6 +544,7 @@ describe("CAD FX backfill integration with SQLite schema 0009", () => {
         skippedRows: 0,
         unratedRowsBefore: rowsTargeted,
         unratedRowsAfter: rowsTargeted,
+        verificationStatus: "skipped" as const,
         rowsTargeted,
         statementsPlanned: 0,
         batchesExecuted: 0,
@@ -649,6 +650,7 @@ describe("CAD FX backfill integration with SQLite schema 0009", () => {
     assert.equal(result.artifact.summary.skippedRows, 2);
     assert.equal(result.artifact.summary.unratedRowsBefore, 3);
     assert.equal(result.artifact.summary.unratedRowsAfter, 2);
+    assert.equal(result.artifact.summary.verificationStatus, "verified");
 
     // When all remaining dates exceed cutoff, skip fetch and SQL writes cleanly.
     const repeat = await runCadFxBackfill({
@@ -666,6 +668,7 @@ describe("CAD FX backfill integration with SQLite schema 0009", () => {
     assert.equal(repeat.statementsPlanned, 0);
     assert.equal(repeat.artifact.summary.skippedRows, 2);
     assert.equal(repeat.artifact.summary.unratedRowsAfter, 2);
+    assert.equal(repeat.artifact.summary.verificationStatus, "skipped");
   });
 
   it("enforces confirmRemote programmatically and preserves audit mappings when a mid-run batch fails", async (t) => {
@@ -699,7 +702,7 @@ describe("CAD FX backfill integration with SQLite schema 0009", () => {
       target: "remote",
       queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
       queryUnratedCadDates: remoteClient.queryUnratedCadDates,
-      queryUnratedCadCount: remoteClient.queryUnratedCadCount,
+      queryUnratedCadCount: async () => 1,
       executeBatch: async () => {
         batchAttempts += 1;
         if (batchAttempts === 2) {
@@ -728,6 +731,62 @@ describe("CAD FX backfill integration with SQLite schema 0009", () => {
     const saved = JSON.parse(readFileSync(join(artifactsDir, "cad-fx-partial-fail.json"), "utf-8"));
     assert.equal(saved.mappings.length, 51);
     assert.equal(saved.summary.batchesExecuted, 1);
+    assert.equal(saved.summary.unratedRowsAfter, 1);
+    assert.equal(saved.summary.verificationStatus, "incomplete");
+
+    // Batch returning { success: false } also fails closed and queries remaining count.
+    const falseResultClient: CadFxDatabaseClient = {
+      target: "local",
+      queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
+      queryUnratedCadDates: async () => [{ date: "2024-01-01", rowCount: 1 }],
+      queryUnratedCadCount: async () => {
+        throw new Error("count unavailable");
+      },
+      executeBatch: async () => ({ success: false, stdout: "batch rejected" }),
+    };
+    await assert.rejects(
+      runCadFxBackfill({
+        client: falseResultClient,
+        dryRun: false,
+        artifactsDir,
+        runId: "false-result-fail",
+        observations: [{ date: "2024-01-01", rate: 0.74 }],
+      }),
+      /batch 1 reported failure/,
+    );
+    const falseSaved = JSON.parse(
+      readFileSync(join(artifactsDir, "cad-fx-false-result-fail.json"), "utf-8"),
+    );
+    assert.equal(falseSaved.summary.batchesExecuted, 0);
+    assert.equal(falseSaved.summary.unratedRowsAfter, null);
+    assert.equal(falseSaved.summary.verificationStatus, "incomplete");
+
+    // Post-batch verification failure preserves committed batch count and marks verification incomplete.
+    const verifyFailClient: CadFxDatabaseClient = {
+      target: "local",
+      queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
+      queryUnratedCadDates: async () => [{ date: "2024-01-01", rowCount: 2 }],
+      queryUnratedCadCount: async () => {
+        throw new Error("verification timeout");
+      },
+      executeBatch: async () => ({ success: true, stdout: "ok" }),
+    };
+    await assert.rejects(
+      runCadFxBackfill({
+        client: verifyFailClient,
+        dryRun: false,
+        artifactsDir,
+        runId: "verify-fail",
+        observations: [{ date: "2024-01-01", rate: 0.74 }],
+      }),
+      /verification timeout/,
+    );
+    const verifyFailSaved = JSON.parse(
+      readFileSync(join(artifactsDir, "cad-fx-verify-fail.json"), "utf-8"),
+    );
+    assert.equal(verifyFailSaved.summary.batchesExecuted, 1);
+    assert.equal(verifyFailSaved.summary.unratedRowsAfter, null);
+    assert.equal(verifyFailSaved.summary.verificationStatus, "incomplete");
   });
 });
 

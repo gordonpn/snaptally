@@ -619,20 +619,22 @@ pnpm wrangler d1 execute budget-db --local \
 Use `scripts/backfill-cad-fx.ts` to populate `fx_rate` (USD per 1 CAD) on historical unrated `CAD` rows (`WHERE currency = 'CAD' AND fx_rate IS NULL`) using Bank of Canada `FXCADUSD` daily observations. Weekend and holiday transaction dates carry forward the nearest prior published business-day rate. Only completed historical dates on or before yesterday UTC are backfilled so today or future-dated rows are skipped rather than stamped with a provisional prior rate.
 
 1. Confirm `0009_allow_fx_rate_on_cad.sql` is applied on the target D1 database before running writes.
-2. Before any `--remote` write, create a production snapshot with `just db-backup-remote`.
-3. Run `--dry-run` first, execute updates, and verify zero unrated `CAD` rows remain:
+2. Validate end-to-end against a migrated non-production local D1 copy (`just db-reset-local` and `just test`). If the local database has no eligible unrated `CAD` rows yet, insert synthetic unrated `CAD` test rows on completed historical dates, run `just backfill-cad-fx-dry-run` followed by `just backfill-cad-fx-local`, confirm `Unrated rows after` drops to zero for eligible dates, and reset with `just db-reset-local`.
+3. Before any `--remote` write, create a production snapshot with `just db-backup-remote`.
+4. Run `--dry-run` first, execute updates, and verify zero eligible unrated `CAD` rows remain using `source.maxEligibleDate` recorded in that apply run's audit artifact (do not recalculate the cutoff after midnight UTC):
 
 ```bash
-# Local preview and apply
+# Local preview and apply on a migrated copy with eligible CAD rows
+just db-reset-local
 just backfill-cad-fx-dry-run
 just backfill-cad-fx-local
 
-# Production backup, preview, apply, and verify
+# Production backup, preview, apply, and verify (replace <maxEligibleDate> with source.maxEligibleDate from the apply audit JSON)
 just db-backup-remote
 node scripts/backfill-cad-fx.ts --dry-run --remote
 node scripts/backfill-cad-fx.ts --remote --yes
 pnpm wrangler d1 execute budget-db --remote \
-  --command "SELECT COUNT(*) AS unrated_cad FROM transactions WHERE currency = 'CAD' AND fx_rate IS NULL;"
+  --command "SELECT COUNT(*) AS unrated_cad FROM transactions WHERE currency = 'CAD' AND fx_rate IS NULL AND date <= '<maxEligibleDate>';"
 ```
 
 Each run writes a sanitized date-to-rate audit JSON file in `.backfill-runs/` (`cad-fx-<runId>.json`, mode `0600`) containing only dates, row counts, and assigned rates without transaction IDs, merchants, cards, or amounts. Repeat runs are idempotent because rows with non-null `fx_rate` and `USD` rows are never modified.
