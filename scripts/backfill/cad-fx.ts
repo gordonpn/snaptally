@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { type CommandRunner, escapeSqlLiteral, parseJsonOutput } from "./db.ts";
 import type { BackfillTarget } from "./types.ts";
@@ -14,6 +14,8 @@ export const CAD_FX_BATCH_SIZE = 50;
 export const REQUIRED_CAD_FX_MIGRATION = "0009_allow_fx_rate_on_cad.sql";
 
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const SAFE_RUN_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const NUMERIC_RATE_STRING_PATTERN = /^\d+(?:\.\d+)?$/;
 
 export interface UnratedCadDateGroup {
   readonly date: string;
@@ -44,12 +46,15 @@ export interface CadFxAuditArtifact {
     readonly url: string | null;
     readonly fetchStartDate: string | null;
     readonly fetchEndDate: string | null;
+    readonly maxEligibleDate: string;
     readonly observationsLoaded: number;
   };
   readonly summary: {
     readonly distinctDates: number;
     readonly exactMatches: number;
     readonly carriedForwardDates: number;
+    readonly skippedDatesCount: number;
+    readonly skippedRows: number;
     readonly unratedRowsBefore: number;
     readonly unratedRowsAfter: number;
     readonly rowsTargeted: number;
@@ -58,6 +63,7 @@ export interface CadFxAuditArtifact {
     readonly minFxRate: number | null;
     readonly maxFxRate: number | null;
   };
+  readonly skippedDates: readonly UnratedCadDateGroup[];
   readonly mappings: readonly DateRateMapping[];
 }
 
@@ -72,9 +78,11 @@ export interface CadFxDatabaseClient {
 export interface CadFxBackfillOptions {
   readonly client: CadFxDatabaseClient;
   readonly dryRun: boolean;
+  readonly confirmRemote?: boolean;
   readonly artifactsDir?: string;
   readonly runId?: string;
   readonly now?: Date;
+  readonly maxEligibleDate?: string;
   readonly fetchImpl?: typeof fetch;
   readonly observations?: readonly FxRateObservation[];
 }
@@ -160,7 +168,14 @@ export function parseBocValetObservations(payload: unknown): FxRateObservation[]
       throw new Error(`Missing FXCADUSD value for observation date ${rawDate}`);
     }
     const rawRate = seriesEntry.v;
-    const rate = typeof rawRate === "number" ? rawRate : Number(rawRate);
+    let rate: number;
+    if (typeof rawRate === "number") {
+      rate = rawRate;
+    } else if (typeof rawRate === "string" && NUMERIC_RATE_STRING_PATTERN.test(rawRate.trim())) {
+      rate = Number(rawRate.trim());
+    } else {
+      throw new Error(`Invalid FXCADUSD rate format for ${rawDate}: ${JSON.stringify(rawRate)}`);
+    }
     if (!Number.isFinite(rate) || rate <= 0 || rate > CAD_FX_MAX_RATE) {
       throw new Error(
         `Invalid FXCADUSD rate for ${rawDate}: ${String(rawRate)} (expected positive <= ${CAD_FX_MAX_RATE})`,
@@ -282,17 +297,41 @@ export function buildCadFxUpdateStatements(mappings: readonly DateRateMapping[])
   });
 }
 
-/** Writes the sanitized date-to-rate backfill audit artifact with restricted file permissions. */
+/** Validates runId containment and writes the audit JSON artifact atomically (mode 0600). */
 export function writeCadFxAuditArtifact(
   artifactsDir: string,
   artifact: CadFxAuditArtifact,
 ): string {
-  mkdirSync(artifactsDir, { recursive: true });
-  const artifactPath = join(artifactsDir, `cad-fx-${artifact.runId}.json`);
-  writeFileSync(artifactPath, JSON.stringify(artifact, null, 2), {
-    encoding: "utf-8",
-    mode: 0o600,
-  });
+  if (
+    !SAFE_RUN_ID_PATTERN.test(artifact.runId) ||
+    artifact.runId === "." ||
+    artifact.runId === ".." ||
+    artifact.runId.includes("..")
+  ) {
+    throw new Error(`Invalid audit artifact runId: ${artifact.runId}`);
+  }
+  const resolvedDir = resolve(artifactsDir);
+  const artifactPath = resolve(resolvedDir, `cad-fx-${artifact.runId}.json`);
+  if (!artifactPath.startsWith(`${resolvedDir}${sep}`)) {
+    throw new Error(`Artifact path escapes directory bounds: ${artifactPath}`);
+  }
+
+  mkdirSync(resolvedDir, { recursive: true });
+  const tempPath = resolve(
+    resolvedDir,
+    `.cad-fx-${artifact.runId}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+  );
+  const payload = JSON.stringify(artifact, null, 2);
+
+  try {
+    writeFileSync(tempPath, payload, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    renameSync(tempPath, artifactPath);
+  } catch (error: unknown) {
+    if (existsSync(tempPath)) {
+      unlinkSync(tempPath);
+    }
+    throw error;
+  }
   return artifactPath;
 }
 
@@ -458,13 +497,37 @@ function defaultRunId(now: Date): string {
 export async function runCadFxBackfill(
   options: CadFxBackfillOptions,
 ): Promise<CadFxBackfillResult> {
+  if (!options.dryRun && options.client.target === "remote" && !options.confirmRemote) {
+    throw new Error("Remote CAD FX backfill requires confirmRemote: true (or dryRun: true).");
+  }
+
   const now = options.now ?? new Date();
+  const maxEligibleDate =
+    options.maxEligibleDate ?? shiftIsoDate(now.toISOString().slice(0, 10), -1);
+  if (!isIsoDate(maxEligibleDate)) {
+    throw new Error(`Invalid maxEligibleDate: ${maxEligibleDate}`);
+  }
+
   const runId = options.runId ?? defaultRunId(now);
   const artifactsDir = options.artifactsDir ?? ".backfill-runs";
   const groups = await options.client.queryUnratedCadDates();
   const unratedRowsBefore = groups.reduce((acc, group) => acc + group.rowCount, 0);
 
-  if (groups.length === 0) {
+  const eligibleGroups: UnratedCadDateGroup[] = [];
+  const skippedDates: UnratedCadDateGroup[] = [];
+  for (const group of groups) {
+    if (!isIsoDate(group.date)) {
+      throw new Error(`Invalid transaction date in database: ${group.date}`);
+    }
+    if (group.date <= maxEligibleDate) {
+      eligibleGroups.push(group);
+    } else {
+      skippedDates.push(group);
+    }
+  }
+  const skippedRows = skippedDates.reduce((acc, group) => acc + group.rowCount, 0);
+
+  if (eligibleGroups.length === 0) {
     const artifact: CadFxAuditArtifact = {
       runId,
       timestamp: now.toISOString(),
@@ -476,27 +539,31 @@ export async function runCadFxBackfill(
         url: null,
         fetchStartDate: null,
         fetchEndDate: null,
+        maxEligibleDate,
         observationsLoaded: 0,
       },
       summary: {
         distinctDates: 0,
         exactMatches: 0,
         carriedForwardDates: 0,
-        unratedRowsBefore: 0,
-        unratedRowsAfter: 0,
+        skippedDatesCount: skippedDates.length,
+        skippedRows,
+        unratedRowsBefore,
+        unratedRowsAfter: unratedRowsBefore,
         rowsTargeted: 0,
         statementsPlanned: 0,
         batchesExecuted: 0,
         minFxRate: null,
         maxFxRate: null,
       },
+      skippedDates,
       mappings: [],
     };
     const artifactPath = writeCadFxAuditArtifact(artifactsDir, artifact);
     return { artifact, artifactPath, statementsPlanned: 0, batchesExecuted: 0 };
   }
 
-  const sortedDates = groups.map((group) => group.date).sort((a, b) => a.localeCompare(b));
+  const sortedDates = eligibleGroups.map((group) => group.date).sort((a, b) => a.localeCompare(b));
   const minDate = sortedDates[0];
   const maxDate = sortedDates[sortedDates.length - 1];
   const fetchStartDate = shiftIsoDate(minDate, -CAD_FX_LOOKBACK_DAYS);
@@ -512,31 +579,18 @@ export async function runCadFxBackfill(
     observations = fetched.observations;
   }
 
-  const mappings = mapDatesToRates(groups, observations);
+  const mappings = mapDatesToRates(eligibleGroups, observations);
   const statements = buildCadFxUpdateStatements(mappings);
-
-  let batchesExecuted = 0;
-  if (!options.dryRun) {
-    const migrations = await options.client.queryMigrations();
-    if (!migrations.includes(REQUIRED_CAD_FX_MIGRATION)) {
-      throw new Error(
-        `Required migration ${REQUIRED_CAD_FX_MIGRATION} is not applied on ${options.client.target} database`,
-      );
-    }
-    for (let index = 0; index < statements.length; index += CAD_FX_BATCH_SIZE) {
-      const chunk = statements.slice(index, index + CAD_FX_BATCH_SIZE);
-      await options.client.executeBatch(chunk);
-      batchesExecuted += 1;
-    }
-  }
-
-  const unratedRowsAfter = options.dryRun
-    ? unratedRowsBefore
-    : await options.client.queryUnratedCadCount();
-
   const rates = mappings.map((mapping) => mapping.fxRate);
   const carriedForwardDates = mappings.filter((mapping) => mapping.carriedForward).length;
-  const artifact: CadFxAuditArtifact = {
+  const rowsTargeted = eligibleGroups.reduce((acc, group) => acc + group.rowCount, 0);
+  const minFxRate = Math.min(...rates);
+  const maxFxRate = Math.max(...rates);
+
+  const buildArtifact = (
+    batchesExecuted: number,
+    unratedRowsAfter: number,
+  ): CadFxAuditArtifact => ({
     runId,
     timestamp: now.toISOString(),
     mode: options.dryRun ? "dry-run" : "apply",
@@ -547,23 +601,60 @@ export async function runCadFxBackfill(
       url: sourceUrl,
       fetchStartDate,
       fetchEndDate,
+      maxEligibleDate,
       observationsLoaded: observations.length,
     },
     summary: {
       distinctDates: mappings.length,
       exactMatches: mappings.length - carriedForwardDates,
       carriedForwardDates,
+      skippedDatesCount: skippedDates.length,
+      skippedRows,
       unratedRowsBefore,
       unratedRowsAfter,
-      rowsTargeted: unratedRowsBefore,
+      rowsTargeted,
       statementsPlanned: statements.length,
       batchesExecuted,
-      minFxRate: Math.min(...rates),
-      maxFxRate: Math.max(...rates),
+      minFxRate,
+      maxFxRate,
     },
+    skippedDates,
     mappings,
-  };
+  });
 
+  let batchesExecuted = 0;
+  if (!options.dryRun) {
+    const migrations = await options.client.queryMigrations();
+    if (!migrations.includes(REQUIRED_CAD_FX_MIGRATION)) {
+      throw new Error(
+        `Required migration ${REQUIRED_CAD_FX_MIGRATION} is not applied on ${options.client.target} database`,
+      );
+    }
+
+    // Persist planned date-to-rate mappings before executing any database writes.
+    writeCadFxAuditArtifact(artifactsDir, buildArtifact(0, unratedRowsBefore));
+
+    try {
+      for (let index = 0; index < statements.length; index += CAD_FX_BATCH_SIZE) {
+        const chunk = statements.slice(index, index + CAD_FX_BATCH_SIZE);
+        await options.client.executeBatch(chunk);
+        batchesExecuted += 1;
+      }
+    } catch (error: unknown) {
+      try {
+        writeCadFxAuditArtifact(artifactsDir, buildArtifact(batchesExecuted, unratedRowsBefore));
+      } catch {
+        // Keep the pre-batch artifact and surface the underlying SQL batch failure.
+      }
+      throw error;
+    }
+  }
+
+  const unratedRowsAfter = options.dryRun
+    ? unratedRowsBefore
+    : await options.client.queryUnratedCadCount();
+
+  const artifact = buildArtifact(batchesExecuted, unratedRowsAfter);
   const artifactPath = writeCadFxAuditArtifact(artifactsDir, artifact);
   return {
     artifact,

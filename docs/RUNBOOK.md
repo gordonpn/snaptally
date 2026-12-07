@@ -616,7 +616,7 @@ pnpm wrangler d1 execute budget-db --local \
 
 ### 8.7 Historical CAD FX Rate Backfill
 
-Use `scripts/backfill-cad-fx.ts` to populate `fx_rate` (USD per 1 CAD) on historical unrated `CAD` rows (`WHERE currency = 'CAD' AND fx_rate IS NULL`) using Bank of Canada `FXCADUSD` daily observations. Weekend and holiday transaction dates carry forward the nearest prior published business-day rate.
+Use `scripts/backfill-cad-fx.ts` to populate `fx_rate` (USD per 1 CAD) on historical unrated `CAD` rows (`WHERE currency = 'CAD' AND fx_rate IS NULL`) using Bank of Canada `FXCADUSD` daily observations. Weekend and holiday transaction dates carry forward the nearest prior published business-day rate. Only completed historical dates on or before yesterday UTC are backfilled so today or future-dated rows are skipped rather than stamped with a provisional prior rate.
 
 1. Confirm `0009_allow_fx_rate_on_cad.sql` is applied on the target D1 database before running writes.
 2. Before any `--remote` write, create a production snapshot with `just db-backup-remote`.

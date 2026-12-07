@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -102,6 +102,15 @@ describe("CAD FX backfill pure helpers", () => {
         }),
       /Invalid FXCADUSD rate/,
     );
+    for (const invalidFormat of [true, [0.75], null, "", "   ", "1e-1", "-0.75"]) {
+      assert.throws(
+        () =>
+          parseBocValetObservations({
+            observations: [{ d: "2023-06-16", FXCADUSD: { v: invalidFormat } }],
+          }),
+        /Invalid FXCADUSD rate format/,
+      );
+    }
   });
 
   it("fetches Valet observations and surfaces HTTP failures", async () => {
@@ -511,45 +520,187 @@ describe("CAD FX backfill integration with SQLite schema 0009", () => {
     assert.equal(result.artifact.summary.unratedRowsAfter, 0);
   });
 
-  it("writes audit artifacts atomically via writeCadFxAuditArtifact", (t) => {
+  it("writes audit artifacts atomically with 0600 permissions and validates runId containment", (t) => {
     const dir = createTempDir(t);
-    const path = writeCadFxAuditArtifact(dir, {
-      runId: "manual-check",
+    const makeArtifact = (runId: string, rowsTargeted: number) => ({
+      runId,
       timestamp: "2026-12-06T00:00:00.000Z",
-      mode: "dry-run",
-      target: "memory",
+      mode: "dry-run" as const,
+      target: "memory" as const,
       source: {
-        provider: "bank_of_canada_valet",
-        series: "FXCADUSD",
+        provider: "bank_of_canada_valet" as const,
+        series: "FXCADUSD" as const,
         url: null,
         fetchStartDate: null,
         fetchEndDate: null,
+        maxEligibleDate: "2026-12-05",
         observationsLoaded: 0,
       },
       summary: {
         distinctDates: 0,
         exactMatches: 0,
         carriedForwardDates: 0,
-        unratedRowsBefore: 0,
-        unratedRowsAfter: 0,
-        rowsTargeted: 0,
+        skippedDatesCount: 0,
+        skippedRows: 0,
+        unratedRowsBefore: rowsTargeted,
+        unratedRowsAfter: rowsTargeted,
+        rowsTargeted,
         statementsPlanned: 0,
         batchesExecuted: 0,
         minFxRate: null,
         maxFxRate: null,
       },
+      skippedDates: [],
       mappings: [],
     });
-    assert.equal(path, join(dir, "cad-fx-manual-check.json"));
+
+    const firstPath = writeCadFxAuditArtifact(dir, makeArtifact("manual-check", 1));
+    assert.equal(firstPath, join(dir, "cad-fx-manual-check.json"));
+    assert.equal(statSync(firstPath).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(readFileSync(firstPath, "utf-8")).summary.rowsTargeted, 1);
+
+    // Repeat write atomically replaces target file without leaving temporary files behind.
+    writeCadFxAuditArtifact(dir, makeArtifact("manual-check", 2));
+    assert.equal(JSON.parse(readFileSync(firstPath, "utf-8")).summary.rowsTargeted, 2);
+    assert.deepEqual(readdirSync(dir), ["cad-fx-manual-check.json"]);
+
+    for (const badRunId of ["../escape", "nested/id", "..", ".", "bad id"]) {
+      assert.throws(
+        () => writeCadFxAuditArtifact(dir, makeArtifact(badRunId, 0)),
+        /Invalid audit artifact runId/,
+      );
+    }
+  });
+
+  it("skips today and future dates while allowing completed weekend carry-forward", async (t) => {
+    const db = createTestDatabase();
+    t.after(() => db.close());
+
+    const insert = db.prepare(`
+      INSERT INTO transactions (
+        id, user_id, date, card, parent_bucket, subcategory, merchant, gross_amount, reimbursement, currency, fx_rate
+      ) VALUES (?, 'usr_default', ?, 'RBC', 'Guilt-Free', 'Dining', 'Cafe', 25.0, 0, 'CAD', NULL);
+    `);
+    insert.run("cad_saturday", "2026-12-05");
+    insert.run("cad_today", "2026-12-06");
+    insert.run("cad_future", "2026-12-08");
+
+    const artifactsDir = createTempDir(t);
+    const client = new MemoryCadFxDatabaseClient(db);
+    let fetchCalls = 0;
+    const result = await runCadFxBackfill({
+      client,
+      dryRun: false,
+      artifactsDir,
+      runId: "cutoff-mixed",
+      now: new Date("2026-12-06T12:00:00Z"),
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response(
+          JSON.stringify({ observations: [{ d: "2026-12-04", FXCADUSD: { v: "0.7036" } }] }),
+          { status: 200 },
+        );
+      },
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(result.artifact.source.maxEligibleDate, "2026-12-05");
+    assert.equal(result.artifact.summary.distinctDates, 1);
+    assert.equal(result.artifact.summary.carriedForwardDates, 1);
+    assert.equal(result.artifact.summary.skippedDatesCount, 2);
+    assert.equal(result.artifact.summary.skippedRows, 2);
+    assert.equal(result.artifact.summary.unratedRowsBefore, 3);
+    assert.equal(result.artifact.summary.unratedRowsAfter, 2);
+
+    // When all remaining dates exceed cutoff, skip fetch and SQL writes cleanly.
+    const repeat = await runCadFxBackfill({
+      client,
+      dryRun: false,
+      artifactsDir,
+      runId: "cutoff-only-future",
+      now: new Date("2026-12-06T12:00:00Z"),
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        throw new Error("Should not fetch when no eligible dates remain");
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(repeat.statementsPlanned, 0);
+    assert.equal(repeat.artifact.summary.skippedRows, 2);
+    assert.equal(repeat.artifact.summary.unratedRowsAfter, 2);
+  });
+
+  it("enforces confirmRemote programmatically and preserves audit mappings when a mid-run batch fails", async (t) => {
+    const artifactsDir = createTempDir(t);
+    const remoteClient: CadFxDatabaseClient = {
+      target: "remote",
+      queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
+      queryUnratedCadDates: async () => [
+        { date: "2024-01-01", rowCount: 1 },
+        ...Array.from({ length: 50 }, (_, index) => ({
+          date: shiftIsoDate("2024-01-02", index),
+          rowCount: 1,
+        })),
+      ],
+      queryUnratedCadCount: async () => 51,
+      executeBatch: async () => ({ success: true, stdout: "ok" }),
+    };
+
+    await assert.rejects(
+      runCadFxBackfill({
+        client: remoteClient,
+        dryRun: false,
+        artifactsDir,
+        runId: "remote-unconfirmed",
+      }),
+      /confirmRemote: true/,
+    );
+
+    let batchAttempts = 0;
+    const partialFailClient: CadFxDatabaseClient = {
+      target: "remote",
+      queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
+      queryUnratedCadDates: remoteClient.queryUnratedCadDates,
+      queryUnratedCadCount: remoteClient.queryUnratedCadCount,
+      executeBatch: async () => {
+        batchAttempts += 1;
+        if (batchAttempts === 2) {
+          throw new Error("simulated batch 2 failure");
+        }
+        return { success: true, stdout: "ok" };
+      },
+    };
+    const observations = Array.from({ length: 51 }, (_, index) => ({
+      date: shiftIsoDate("2024-01-01", index),
+      rate: 0.74,
+    }));
+
+    await assert.rejects(
+      runCadFxBackfill({
+        client: partialFailClient,
+        dryRun: false,
+        confirmRemote: true,
+        artifactsDir,
+        runId: "partial-fail",
+        observations,
+      }),
+      /simulated batch 2 failure/,
+    );
+
+    const saved = JSON.parse(readFileSync(join(artifactsDir, "cad-fx-partial-fail.json"), "utf-8"));
+    assert.equal(saved.mappings.length, 51);
+    assert.equal(saved.summary.batchesExecuted, 1);
   });
 });
 
 describe("WranglerCadFxDatabaseClient and CLI parsing", () => {
-  it("executes read queries and cleans up temporary batch SQL files", async () => {
+  it("targets --remote and --local flags explicitly, cleans temp files, and rethrows batch failures", async () => {
     const commands: string[][] = [];
     let observedTempFilePath = "";
     const client = new WranglerCadFxDatabaseClient("remote", (cmd, args) => {
       assert.equal(cmd, "pnpm");
+      assert.ok(args.includes("--remote"));
+      assert.equal(args.includes("--local"), false);
       commands.push([...args]);
       if (args.includes("--file")) {
         observedTempFilePath = args[args.indexOf("--file") + 1] ?? "";
@@ -581,6 +732,24 @@ describe("WranglerCadFxDatabaseClient and CLI parsing", () => {
     assert.ok(observedTempFilePath.length > 0);
     assert.throws(() => statSync(observedTempFilePath));
     assert.equal(commands.length, 4);
+
+    let failedTempFile = "";
+    const failingLocalClient = new WranglerCadFxDatabaseClient("local", (cmd, args) => {
+      assert.equal(cmd, "pnpm");
+      assert.ok(args.includes("--local"));
+      assert.equal(args.includes("--remote"), false);
+      failedTempFile = args[args.indexOf("--file") + 1] ?? "";
+      throw new Error("wrangler execute failed");
+    });
+
+    await assert.rejects(
+      failingLocalClient.executeBatch([
+        "UPDATE transactions SET fx_rate = 0.7573 WHERE currency = 'CAD' AND fx_rate IS NULL AND date = '2023-06-16';",
+      ]),
+      /wrangler execute failed/,
+    );
+    assert.ok(failedTempFile.length > 0);
+    assert.throws(() => statSync(failedTempFile));
   });
 
   it("validates CLI argument combinations safely", () => {
@@ -655,5 +824,23 @@ describe("WranglerCadFxDatabaseClient and CLI parsing", () => {
     assert.equal(applyExit, 0);
     assert.ok(logs.some((line) => line.includes("Unrated rows after   : 0")));
     assert.ok(logs.some((line) => line.includes("FX rate range        : 0.7573 .. 0.7573")));
+
+    const incompleteClient: CadFxDatabaseClient = {
+      target: "local",
+      queryMigrations: async () => [REQUIRED_CAD_FX_MIGRATION],
+      queryUnratedCadDates: async () => [{ date: "2023-06-16", rowCount: 1 }],
+      queryUnratedCadCount: async () => 1,
+      executeBatch: async () => ({ success: true, stdout: "ok" }),
+    };
+    const incompleteExit = await runCadFxCli(["--local", "--artifacts-dir", artifactsDir], {
+      clientFactory: () => incompleteClient,
+      log: (m) => logs.push(m),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ observations: [{ d: "2023-06-16", FXCADUSD: { v: "0.7573" } }] }),
+          { status: 200 },
+        ),
+    });
+    assert.equal(incompleteExit, 1);
   });
 });

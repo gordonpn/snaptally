@@ -72,12 +72,8 @@ export function parseCadFxCliArgs(argv: readonly string[]): CadFxCliConfig {
   }
 
   const dryRun = Boolean(values["dry-run"]);
-  if (!isLocal && !isRemote) {
-    if (!dryRun) {
-      throw new Error(
-        "Specify --local or --remote (or use --dry-run to preview against local D1).",
-      );
-    }
+  if (!isLocal && !isRemote && !dryRun) {
+    throw new Error("Specify --local or --remote (or use --dry-run to preview against local D1).");
   }
 
   const target: "local" | "remote" = isRemote ? "remote" : "local";
@@ -118,6 +114,7 @@ export async function runCadFxCli(
   const result = await runCadFxBackfill({
     client,
     dryRun: config.dryRun,
+    confirmRemote: config.yes,
     artifactsDir: config.artifactsDir,
     fetchImpl: deps.fetchImpl,
   });
@@ -128,6 +125,11 @@ export async function runCadFxCli(
   );
   log(`Distinct dates       : ${summary.distinctDates}`);
   log(`Exact / carry-fwd    : ${summary.exactMatches} / ${summary.carriedForwardDates}`);
+  if (summary.skippedRows > 0) {
+    log(
+      `Skipped (> cutoff)   : ${summary.skippedDatesCount} dates (${summary.skippedRows} rows; cutoff ${result.artifact.source.maxEligibleDate})`,
+    );
+  }
   log(`Unrated rows before  : ${summary.unratedRowsBefore}`);
   log(`Unrated rows after   : ${summary.unratedRowsAfter}`);
   log(`Statements planned   : ${result.statementsPlanned}`);
@@ -137,6 +139,10 @@ export async function runCadFxCli(
   }
   log(`Audit artifact       : ${result.artifactPath}`);
 
+  if (!config.dryRun && summary.unratedRowsAfter > summary.skippedRows) {
+    return 1;
+  }
+
   return 0;
 }
 
@@ -145,8 +151,14 @@ const isDirectEntry =
   resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectEntry) {
-  runCadFxCli(process.argv.slice(2)).catch((error: unknown) => {
-    console.error("CAD FX backfill failed:", error);
-    process.exit(1);
-  });
+  runCadFxCli(process.argv.slice(2))
+    .then((exitCode) => {
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
+    })
+    .catch((error: unknown) => {
+      console.error("CAD FX backfill failed:", error);
+      process.exit(1);
+    });
 }
