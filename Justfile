@@ -99,6 +99,18 @@ backfill-verify-local:
 backfill-verify-remote:
     node scripts/backfill.ts verify --remote
 
+# Preview historical CAD to USD fx_rate backfill against local D1
+backfill-cad-fx-dry-run:
+    node scripts/backfill-cad-fx.ts --dry-run --local
+
+# Backfill unrated historical CAD rows against local D1
+backfill-cad-fx-local:
+    node scripts/backfill-cad-fx.ts --local
+
+# Preview historical CAD to USD fx_rate backfill against production D1
+backfill-cad-fx-remote-dry-run:
+    node scripts/backfill-cad-fx.ts --dry-run --remote
+
 # Build static assets with Astro
 build:
     pnpm run build
