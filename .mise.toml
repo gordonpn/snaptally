@@ -2,5 +2,5 @@
 [tools]
 node = "22.23.5"
 pnpm = "12.23.0"
-biome = "2.6.9"
+biome = "2.6.10"
 actionlint = "1.7.7"

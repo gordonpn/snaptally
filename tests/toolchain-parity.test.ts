@@ -29,13 +29,13 @@ describe("toolchain declaration parity", () => {
   for (const [name, file, before, after] of [
     ["Node major", ".mise.toml", 'node = "22.', 'node = "24.'],
     ["pnpm major", ".mise.toml", 'pnpm = "12.', 'pnpm = "11.'],
-    ["Biome pin", ".mise.toml", 'biome = "2.6.9"', 'biome = "2.6.7"'],
+    ["Biome pin", ".mise.toml", 'biome = "2.6.10"', 'biome = "2.6.7"'],
     ["actionlint pin", ".mise.toml", 'actionlint = "1.7.7"', 'actionlint = "1.7.8"'],
     ["CI Node", ".github/actions/setup/action.yml", "node-version: 22", "node-version: 24"],
     ["CI pnpm", ".github/actions/setup/action.yml", "version: 12", "version: 11"],
-    ["Biome package", "package.json", '"@biomejs/biome": "2.6.9"', '"@biomejs/biome": "2.6.8"'],
-    ["Biome schema", "biome.json", "/2.6.9/", "/2.6.7/"],
-    ["Biome lock", "pnpm-lock.yaml", "specifier: 2.6.9", "specifier: 2.6.7"],
+    ["Biome package", "package.json", '"@biomejs/biome": "2.6.10"', '"@biomejs/biome": "2.6.8"'],
+    ["Biome schema", "biome.json", "/2.6.10/", "/2.6.7/"],
+    ["Biome lock", "pnpm-lock.yaml", "specifier: 2.6.10", "specifier: 2.6.7"],
     [
       "reviewdog pin",
       ".github/workflows/reviewdog.yml",
@@ -118,7 +118,7 @@ describe("toolchain declaration parity", () => {
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(
           path,
-          file === ".mise.toml" ? text.replace('biome = "2.6.9"', 'biome = "2.6.7"') : text,
+          file === ".mise.toml" ? text.replace('biome = "2.6.10"', 'biome = "2.6.7"') : text,
         );
       }
 
