@@ -47,8 +47,8 @@ machine-specific PATH or environment values are required in the repository.
   mise executable uses the same version.
 - Local actionlint remains the official binary pinned to 1.7.7. CI uses the
   pinned reviewdog action's bundled fork, not that same executable. At action
-  revision `ae857e78c1b42b3d0a49637181b09d3d56d402b4`, its
-  [installer](https://github.com/reviewdog/action-actionlint/blob/ae857e78c1b42b3d0a49637181b09d3d56d402b4/scripts/install-actionlint.sh)
+  revision `21b0d2b49e827194ccb5d015624c00b5a84c093b`, its
+  [installer](https://github.com/reviewdog/action-actionlint/blob/21b0d2b49e827194ccb5d015624c00b5a84c093b/scripts/install-actionlint.sh)
   selects `kjanat/actionlint` 1.17.1. This intentional provenance boundary is
   recorded in `scripts/toolchain-policy.json`; a changed action revision fails
   parity until its bundled version is inspected and the policy is updated.

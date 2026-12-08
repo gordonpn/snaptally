@@ -39,7 +39,7 @@ describe("toolchain declaration parity", () => {
     [
       "reviewdog pin",
       ".github/workflows/reviewdog.yml",
-      "ae857e78c1b42b3d0a49637181b09d3d56d402b4",
+      "21b0d2b49e827194ccb5d015624c00b5a84c093b",
       "0000000000000000000000000000000000000000",
     ],
     [
@@ -90,7 +90,7 @@ describe("toolchain declaration parity", () => {
 
   it("rejects matching short action references in policy and workflow", () => {
     const sources = readToolchainSources(root);
-    const fullSha = "ae857e78c1b42b3d0a49637181b09d3d56d402b4";
+    const fullSha = "21b0d2b49e827194ccb5d015624c00b5a84c093b";
     const shortSha = fullSha.slice(0, 8);
 
     assert.throws(() =>
