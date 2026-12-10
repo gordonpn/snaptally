@@ -937,6 +937,54 @@ describe("activityView", () => {
     }
   });
 
+  it("unlocks the download control when the CSV body stalls after headers", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const hung = Promise.withResolvers<Blob>();
+    t.mock.method(globalThis, "fetch", (_url: unknown, init?: RequestInit) => {
+      const response = new Response("id\r\n", { status: 200 });
+      response.blob = () => hung.promise;
+      init?.signal?.addEventListener("abort", () => {
+        hung.reject(new DOMException("Request aborted", "AbortError"));
+      });
+      return Promise.resolve(response);
+    });
+    const view = activityView();
+    view.token = "export-token";
+    const downloading = view.downloadCsv();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    t.mock.timers.tick(15_000);
+    assert.equal(view.downloading, true);
+    t.mock.timers.tick(60_000);
+    await downloading;
+    assert.equal(view.downloading, false);
+    assert.equal(view.downloadError, "CSV download timed out.");
+  });
+
+  it("unlocks the download control when the export request stalls", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const stalled = Promise.withResolvers<Response>();
+    const fetchMock = t.mock.method(globalThis, "fetch", () => stalled.promise);
+    const view = activityView();
+    view.token = "export-token";
+    view.error = "feed error";
+    const downloading = view.downloadCsv();
+    await Promise.resolve();
+
+    t.mock.timers.tick(14_999);
+    assert.equal(view.downloading, true);
+    t.mock.timers.tick(1);
+
+    assert.equal(fetchMock.mock.calls[0]?.arguments[1]?.signal?.aborted, true);
+    stalled.reject(new DOMException("Request aborted", "AbortError"));
+    await downloading;
+    assert.equal(view.downloading, false);
+    assert.equal(view.error, "feed error");
+    assert.equal(view.downloadError, "CSV download timed out.");
+    assert.equal(fetchMock.mock.callCount(), 1);
+  });
+
   it("downloads the CSV snapshot and reports a missing token or a failed response", async () => {
     const originalFetch = globalThis.fetch;
     const originalCreateObjectURL = URL.createObjectURL;
@@ -967,8 +1015,10 @@ describe("activityView", () => {
       });
 
       const missing = activityView();
+      missing.error = "feed error";
       await missing.downloadCsv();
-      assert.equal(missing.error, "Add an API token in Settings before downloading.");
+      assert.equal(missing.downloadError, "Add an API token in Settings before downloading.");
+      assert.equal(missing.error, "feed error");
       assert.equal(fetched, 0);
 
       globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -980,32 +1030,45 @@ describe("activityView", () => {
       const saved = activityView();
       saved.token = "export-token";
       saved.error = "old error";
+      saved.downloadError = "old download error";
       await saved.downloadCsv();
-      assert.equal(saved.error, null);
+      assert.equal(saved.error, "old error");
+      assert.equal(saved.downloadError, null);
       assert.equal(saved.downloading, false);
       assert.deepEqual(clicks, ["snaptally-transactions.csv"]);
 
-      globalThis.fetch = (async () => new Response("no", { status: 500 })) as typeof fetch;
+      let failedCalls = 0;
+      globalThis.fetch = (async () => {
+        failedCalls += 1;
+        return new Response("no", { status: 500 });
+      }) as typeof fetch;
       const failed = activityView();
       failed.token = "export-token";
       failed.error = "old error";
       await failed.downloadCsv();
-      assert.equal(failed.error, "CSV download failed (500).");
+      assert.equal(failed.error, "old error");
+      assert.equal(failed.downloadError, "CSV download failed (500).");
       assert.equal(failed.downloading, false);
+      await failed.downloadCsv();
+      assert.equal(failedCalls, 2);
 
       globalThis.fetch = (async () => {
         throw new Error("offline");
       }) as typeof fetch;
       const offline = activityView();
       offline.token = "export-token";
+      offline.error = "feed error";
       await offline.downloadCsv();
-      assert.equal(offline.error, "CSV download failed.");
+      assert.equal(offline.error, "feed error");
+      assert.equal(offline.downloadError, "CSV download failed.");
 
       globalThis.fetch = (async () => new Response("no", { status: 401 })) as typeof fetch;
       const unauthorized = activityView();
       unauthorized.token = "export-token";
+      unauthorized.error = "feed error";
       await unauthorized.downloadCsv();
-      assert.match(unauthorized.error ?? "", /Unauthorized/);
+      assert.equal(unauthorized.error, "feed error");
+      assert.match(unauthorized.downloadError ?? "", /Unauthorized/);
 
       const pending = Promise.withResolvers<Response>();
       let calls = 0;

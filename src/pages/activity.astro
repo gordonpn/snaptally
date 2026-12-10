@@ -171,6 +171,21 @@ import Layout from "../layouts/Layout.astro";
       </div>
     </template>
 
+    <!-- Download Error Banner -->
+    <template x-if="downloadError">
+      <div class="flex-none rounded-xl neu-inset border-l-4 border-error p-3 my-2 text-xs text-neu-text flex items-center justify-between gap-2" role="alert">
+        <span class="flex-1" x-text="downloadError"></span>
+        <button
+          type="button"
+          x-show="hasToken"
+          class="text-xs font-bold text-primary underline min-h-[44px] min-w-[44px] flex items-center justify-center"
+          @click="downloadCsv()"
+        >
+          Retry
+        </button>
+      </div>
+    </template>
+
     <!-- Delete Error Banner -->
     <template x-if="deleteError">
       <div class="flex-none rounded-xl neu-inset border-l-4 border-error p-3 my-2 text-xs text-neu-text flex items-center justify-between gap-2" role="alert">
