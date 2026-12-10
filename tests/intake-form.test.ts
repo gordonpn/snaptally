@@ -27,6 +27,7 @@ import {
   FALLBACK_STORAGE_KEY,
   getDeadLetterQueue,
   getOutbox,
+  type SyncResult,
   type TransactionCurrency,
 } from "../src/scripts/outbox.ts";
 
@@ -1307,6 +1308,152 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("keeps a replacement token when it is saved while an earlier clear is waiting", async () => {
+    const pendingRaw = JSON.stringify([pendingQueueItem("tx-sync")]);
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(FALLBACK_STORAGE_KEY, pendingRaw);
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.cards = ["Amex Gold"];
+    const gate = Promise.withResolvers<SyncResult>();
+    form.syncTask = gate.promise;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ merchants: [], transactions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => true });
+    try {
+      form.openSettings();
+      form.settingsTokenInput = "";
+      const clearing = form.saveToken();
+      form.openSettings();
+      form.settingsTokenInput = "replacement-token";
+      const replacing = form.saveToken();
+      assert.strictEqual(form.isSettingsOpen, false);
+      assert.strictEqual(form.token, "replacement-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "replacement-token");
+      gate.resolve({ syncedCount: 0, failedCount: 0, unauthorized: false });
+      await clearing;
+      await replacing;
+      if (form.syncTask) {
+        await form.syncTask;
+      }
+      assert.strictEqual(form.token, "replacement-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "replacement-token");
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual((await getOutbox()).length, 1);
+      assert.strictEqual(form.purgingToken, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+    }
+  });
+
+  it("still purges caches when the in-flight sync rejects", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    const form = intakeForm();
+    form.token = "secret-token";
+    const failed = Promise.reject(new Error("sync failed"));
+    failed.catch(() => {});
+    form.syncTask = failed;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    await form.saveToken();
+    assert.strictEqual(form.token, "");
+    assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+    assert.strictEqual(form.purgingToken, false);
+  });
+
+  it("does not apply a token save that a newer save already replaced", async () => {
+    const form = intakeForm();
+    const gate = Promise.withResolvers<SyncResult>();
+    form.syncTask = gate.promise;
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = () => {
+      fetches += 1;
+      return Promise.resolve(
+        new Response(JSON.stringify({ merchants: ["New Cafe"], transactions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+    try {
+      form.openSettings();
+      form.settingsTokenInput = "";
+      const clearing = form.saveToken();
+      form.openSettings();
+      form.settingsTokenInput = "first-token";
+      const first = form.saveToken();
+      form.openSettings();
+      form.settingsTokenInput = "second-token";
+      const second = form.saveToken();
+      gate.resolve({ syncedCount: 0, failedCount: 0, unauthorized: false });
+      await clearing;
+      await first;
+      await second;
+      if (form.syncTask) {
+        await form.syncTask;
+      }
+      assert.strictEqual(form.token, "second-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "second-token");
+      assert.ok(fetches > 0);
+      assert.deepStrictEqual(form.frequentMerchants, ["New Cafe"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("applies a later token save when the earlier save rejects", async () => {
+    const form = intakeForm();
+    const failed = Promise.reject(new Error("save failed"));
+    failed.catch(() => {});
+    form.tokenSaveTask = failed;
+    form.openSettings();
+    form.settingsTokenInput = "replacement-token";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ merchants: [], transactions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    try {
+      await form.saveToken();
+      if (form.syncTask) {
+        await form.syncTask;
+      }
+      assert.strictEqual(form.token, "replacement-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "replacement-token");
+      assert.strictEqual(form.purgingToken, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not enqueue a transaction while a token purge is in progress", async () => {
+    const form = intakeForm();
+    form.purgingToken = true;
+    form.amountCents = 1250;
+    form.card = "Amex Gold";
+    form.merchant = "Cafe";
+    const accepted = await form.submitTransaction();
+    assert.strictEqual(accepted, false);
+    assert.strictEqual(form.amountCents, 1250);
+    assert.deepStrictEqual(await getOutbox(), []);
   });
 
   describe("intakeForm Theme and Appearance Settings", () => {

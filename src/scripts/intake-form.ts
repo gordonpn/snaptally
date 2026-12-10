@@ -379,6 +379,7 @@ export function intakeForm() {
     syncError: "",
     queueError: "",
     syncTask: undefined as Promise<SyncResult> | undefined,
+    tokenSaveTask: undefined as Promise<void> | undefined,
     purgingToken: false,
     retryCount: getRetryCount,
 
@@ -1206,6 +1207,7 @@ export function intakeForm() {
 
     async saveToken(): Promise<void> {
       const trimmed = this.settingsTokenInput.trim();
+      // Store before any wait so a reload keeps the token the user just saved.
       this.token = trimmed;
       try {
         if (typeof localStorage !== "undefined") {
@@ -1219,75 +1221,104 @@ export function intakeForm() {
         // Storage restricted or unavailable
       }
       this.closeSettings();
-      if (this.hasToken) {
-        this.loadFrequentMerchants();
-        this.loadRecentTransactions();
-        this.syncPendingOutbox();
-        return;
-      }
 
-      this.purgingToken = true;
-      try {
-        let inFlightSync = this.syncTask;
-        while (inFlightSync) {
-          const waited = inFlightSync;
+      const previous = this.tokenSaveTask;
+      const task = (async () => {
+        if (previous) {
           try {
-            await waited;
+            await previous;
           } catch {
-            // A failed in-flight sync must not block the local purge.
+            // An earlier token save must not block this one.
           }
-          inFlightSync = this.syncTask === waited ? undefined : this.syncTask;
+        }
+        if (this.token !== trimmed) {
+          return;
+        }
+        if (trimmed.length > 0) {
+          this.loadFrequentMerchants();
+          this.loadRecentTransactions();
+          this.syncPendingOutbox();
+          return;
         }
 
-        let discardQueues = false;
+        this.purgingToken = true;
         try {
-          if (await deviceHasUnsyncedTransactions()) {
-            discardQueues =
-              confirm(
-                "Permanently discard unsynced and failed transactions stored on this device? " +
-                  "Cancel keeps them on this device.",
-              ) === true;
+          let inFlightSync = this.syncTask;
+          while (inFlightSync) {
+            const waited = inFlightSync;
+            try {
+              await waited;
+            } catch {
+              // A failed in-flight sync must not block the local purge.
+            }
+            inFlightSync = this.syncTask === waited ? undefined : this.syncTask;
           }
-        } catch {
-          // Storage restricted or unavailable
-        }
-        if (discardQueues) {
+
+          let discardQueues = false;
+          if (this.token === trimmed) {
+            try {
+              if (await deviceHasUnsyncedTransactions()) {
+                if (this.token === trimmed) {
+                  discardQueues =
+                    confirm(
+                      "Permanently discard unsynced and failed transactions stored on this device? " +
+                        "Cancel keeps them on this device.",
+                    ) === true;
+                }
+              }
+            } catch {
+              // Storage restricted or unavailable
+            }
+          }
+          if (discardQueues) {
+            try {
+              await discardLocalQueues();
+            } catch {
+              // Storage restricted or unavailable
+            }
+            this.outboxCount = 0;
+            this.deadLetterCount = 0;
+            this.outboxItems = [];
+            this.deadLetterItems = [];
+            this.pendingTransactions = [];
+          }
+
+          this.frequentMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
+          this.recentTransactions = [];
+          this.cardHistoryTransactions = [];
+          this.recentlySyncedTransactions = [];
+          this.allMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
+          this.cards = [];
+          this.card = "";
+          this.customCardInput = "";
+          this.isCustomCard = true;
+          this.autoCustomCard = true;
+          this.cardManuallySelected = false;
+          this.inferredCardBaseline = undefined;
           try {
-            await discardLocalQueues();
+            if (typeof localStorage !== "undefined") {
+              // A newer save may have stored its own token while this clear waited.
+              if (this.token === trimmed) {
+                localStorage.removeItem(TOKEN_STORAGE_KEY);
+              }
+              localStorage.removeItem(MERCHANTS_STORAGE_KEY);
+              localStorage.removeItem(CARDS_STORAGE_KEY);
+              localStorage.removeItem(ACTIVITY_CACHE_KEY);
+            }
           } catch {
             // Storage restricted or unavailable
           }
-          this.outboxCount = 0;
-          this.deadLetterCount = 0;
-          this.outboxItems = [];
-          this.deadLetterItems = [];
-          this.pendingTransactions = [];
+        } finally {
+          this.purgingToken = false;
         }
-
-        this.frequentMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
-        this.recentTransactions = [];
-        this.cardHistoryTransactions = [];
-        this.recentlySyncedTransactions = [];
-        this.allMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
-        this.cards = [];
-        this.card = "";
-        this.customCardInput = "";
-        this.isCustomCard = true;
-        this.autoCustomCard = true;
-        this.cardManuallySelected = false;
-        this.inferredCardBaseline = undefined;
-        try {
-          if (typeof localStorage !== "undefined") {
-            localStorage.removeItem(TOKEN_STORAGE_KEY);
-            localStorage.removeItem(MERCHANTS_STORAGE_KEY);
-            localStorage.removeItem(CARDS_STORAGE_KEY);
-            localStorage.removeItem(ACTIVITY_CACHE_KEY);
-          }
-        } catch {
-          // Storage restricted or unavailable
-        }
+      })();
+      this.tokenSaveTask = task;
+      try {
+        await task;
       } finally {
-        this.purgingToken = false;
+        if (this.tokenSaveTask === task) {
+          this.tokenSaveTask = undefined;
+        }
       }
     },
 
@@ -1807,7 +1838,7 @@ export function intakeForm() {
 
     // Transaction submission with 0ms optimistic outbox write
     async submitTransaction(): Promise<boolean> {
-      if (this.loading) {
+      if (this.loading || this.purgingToken) {
         return false;
       }
       this.refreshUneditedDate();
