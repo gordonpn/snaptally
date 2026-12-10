@@ -40,6 +40,8 @@ interface ExportRecord {
 
 /** Spreadsheet apps execute cells that start with these characters. */
 const FORMULA_PREFIX = /^[=+\-@\t\r]/;
+/** Leading whitespace can hide = + - @. A tab or CR with nothing after it is still a prefix. */
+const FORMULA_AFTER_BLANK = /^\s+[=+\-@]/;
 
 /**
  * Accepts an inclusive YYYY-MM-DD bound. Null means the caller omitted it.
@@ -61,7 +63,7 @@ function csvField(value: unknown): string {
     return Number.isFinite(value) ? String(value) : "";
   }
   const text = value === null || value === undefined ? "" : String(value);
-  const safe = FORMULA_PREFIX.test(text) ? `'${text}` : text;
+  const safe = FORMULA_PREFIX.test(text) || FORMULA_AFTER_BLANK.test(text) ? `'${text}` : text;
   if (/[",\r\n]/.test(safe)) {
     return `"${safe.replaceAll('"', '""')}"`;
   }

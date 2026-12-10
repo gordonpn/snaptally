@@ -170,6 +170,24 @@ describe("GET /api/export", () => {
     assert.deepEqual(await response.json(), { error: "Database error during transaction export" });
   });
 
+  it("neutralizes a formula prefix hidden by leading spaces", async () => {
+    const sqlite = createTestDatabase();
+    const { db } = shim(sqlite);
+    sqlite
+      .prepare(insertTransactionQuery)
+      .run("tx-space", "2026-01-05", "Visa", "Food", "Groceries", " =SUM(1,1)", 4, 0, "USD", null);
+    sqlite
+      .prepare(insertTransactionQuery)
+      .run("tx-break", "2026-01-06", "Visa", "Food", "Groceries", "\n=SUM(1,1)", 4, 0, "USD", null);
+    const response = await handleGet(authRequest("/api/export"), db, token);
+    assert.equal(response.status, 200);
+    const csv = await csvText(response);
+    assert.match(csv, /"' =SUM\(1,1\)"/);
+    assert.match(csv, /"'\n=SUM\(1,1\)"/);
+    assert.equal(csv.includes(", =SUM(1,1),"), false);
+    sqlite.close();
+  });
+
   it("writes an RFC 4180 snapshot, neutralizes formulas, and does not change stored rows", async () => {
     const sqlite = createTestDatabase();
     const { db } = shim(sqlite);
