@@ -27,8 +27,8 @@ flowchart TD
         D1[("Cloudflare D1 (Serverless SQLite)")]
     end
 
-    subgraph LocalPortability["Data Portability (Planned)"]
-        CSVExport["Local CSV Backup (Planned: GET /api/export)"]
+    subgraph LocalPortability["Data Portability"]
+        CSVExport["Local CSV Backup (GET /api/export)"]
     end
 
     UI -->|"1. User taps Save (0ms perceived)"| Outbox
@@ -41,7 +41,7 @@ flowchart TD
     Dashboard -.->|"Planned consumer of analysis API"| Middleware
     Middleware --> AnalyticsEngine
     AnalyticsEngine -->|"Monthly aggregates"| D1
-    D1 -.->|"Planned: GET /api/export (CSV)"| CSVExport
+    D1 -->|"6. Snapshot (GET /api/export)"| CSVExport
 ```
 
 ## Core Design Principles
@@ -98,7 +98,7 @@ counts after completion.
 Cloudflare Pages Functions provide the serverless backend using direct file-based route handlers without a separate Workers project or external router framework.
 
 - **Direct Pages Function Handlers**: Routes under `functions/api/` run on the V8 isolate environment (`workerd`) using web-standard `Request`, `Response`, and `PagesFunction<Env>` handlers.
-- **Shared Middleware & Rate Limiting**: `functions/api/_middleware.ts` applies `guardApiRequest` (`functions/api/rate-limit.ts`) to `/api/transactions`, `/api/transactions/:id`, `/api/merchants`, and `/api/analysis/{monthly,categories}`. It hashes trusted client networks via `functions/api/client-ip.ts`, enforces per-minute D1 request and auth-failure quotas (`queries/consume_api_rate_limit.sql`, `queries/cleanup_api_rate_limits.sql`), and delegates token validation to `functions/api/auth.ts`.
+- **Shared Middleware & Rate Limiting**: `functions/api/_middleware.ts` applies `guardApiRequest` (`functions/api/rate-limit.ts`) to `/api/transactions`, `/api/transactions/:id`, `/api/merchants`, `/api/export`, and `/api/analysis/{monthly,categories}`. It hashes trusted client networks via `functions/api/client-ip.ts`, enforces per-minute D1 request and auth-failure quotas (`queries/consume_api_rate_limit.sql`, `queries/cleanup_api_rate_limits.sql`), and delegates token validation to `functions/api/auth.ts`.
 - **Shared Utilities**: `functions/api/query.ts` parses bounded `limit` and `offset` query parameters, and `functions/api/logger.ts` emits structured JSON logs with bearer/secret redaction.
 - **Native D1 Binding**: The database is bound directly to the Pages Function context (`env.DB`), allowing parameterized SQL execution without external network database drivers.
 - **Authentication**: Ingress is guarded by a timing-safe bearer token check (`functions/api/auth.ts`). The client stores a pre-shared token in local storage and sends it via the `Authorization: Bearer <TOKEN>` header.
@@ -109,8 +109,8 @@ Cloudflare Pages Functions provide the serverless backend using direct file-base
   - `GET /api/merchants` (`functions/api/merchants.ts`): Returns `{ merchants: string[] }` ordered by occurrence count descending and recency (`queries/select_frequent_merchants.sql`), with configurable `limit` (default 50, max 200) for autocomplete and frequent merchant quick chips.
   - [`GET /api/analysis/monthly`](../functions/api/analysis/monthly.ts): Four-bucket monthly net spend, budget targets, variance, utilization, and Guilt-Free pacing.
   - [`GET /api/analysis/categories`](../functions/api/analysis/categories.ts): Subcategory net spend and targets for a single analysis bucket.
+  - `GET /api/export` (`functions/api/export.ts`): Authenticated RFC 4180 CSV snapshot of stored transactions (`queries/select_transactions_for_export.sql`). Optional `from` and `to` calendar dates are inclusive and do not change stored rows. The file is the server copy only. Pending and failed on-device outbox and dead-letter records are absent until they sync, and the download is not an off-site backup.
 - **Planned Endpoints (Not Yet Implemented)**:
-  - `GET /api/export`: Planned authenticated CSV export endpoint for local backups (`#226`).
   - `GET /api/analysis/sinking-funds` and `POST /api/analysis/audit`: Future reserve tracking and deferred audits.
   - Future budget target and FX rate endpoints: Not yet exposed in `functions/api/`.
 
@@ -195,11 +195,11 @@ See [docs/budgeting.md](budgeting.md) for complete details on the category taxon
 See [docs/normalization.md](normalization.md) for merchant normalizer specifications, payment rail extraction, and language model fallback contracts.
 See [docs/product-direction.md](product-direction.md) for active Horizon priorities, cuts, and retired scope.
 
-## Downstream Export & Data Portability (Planned)
+## Downstream Export and Data Portability
 
 Google Sheets sync has been retired from SnapTally's workflow; historical records were imported into D1 and SnapTally serves as the sole system of record.
 
-Data portability is planned as a simple authenticated CSV export endpoint (`GET /api/export`, tracked in `#226` for Horizon 2) for local backups. This endpoint is not yet implemented in `functions/api/`.
+`GET /api/export` downloads that server snapshot as CSV. Optional `from` and `to` bounds limit which stored dates are included and do not modify rows. Pending and failed records in the on-device outbox and dead-letter queue are not in the file until they sync. The download is not an off-site backup.
 
 ## Free Tier Operational Capacity
 
@@ -211,11 +211,11 @@ Cloudflare free tier allotments provide substantial headroom for personal budget
 | Pages Functions Requests  | 100,000 requests / day      | Far exceeds personal daily transaction volume        |
 | D1 Database Size          | 500 MB / database           | Accommodates roughly 1.5 to 2 million records        |
 | D1 Row Writes             | 100,000 writes / day        | Point-of-sale entries rarely exceed dozens per day   |
-| D1 Row Reads              | 5,000,000 reads / day       | Activity queries and planned exports stay well under cap |
+| D1 Row Reads              | 5,000,000 reads / day       | Activity queries and CSV export stay well under cap |
 | Inactivity Policy         | No idle pauses or deletions | Data remains intact without periodic pinging         |
 
 ## Implementation Status and Roadmap
 
-1. **Shipped Foundation**: Intake PWA (`/`), Activity Log (`/activity`), IndexedDB outbox and dead-letter queue, USD, CAD, TWD, HKD, and VND currency entry with a manual `fx_rate` for CAD, TWD, HKD, and VND, direct Cloudflare Pages Functions (`POST /api/transactions`, `GET /api/transactions`, `DELETE /api/transactions/:id`, `GET /api/merchants`), monthly and category analysis, D1 schema migrations (`0000` through `0009`), D1 rate limiting, and historical backfill tooling.
-2. **Planned (Horizon 1 and Horizon 2)**: Non-card `Checking`/`e-Transfer` rails and ring-fenced `Property / CAD` (`#63`), Asia local-date boundaries (`#216`), trip tagging and store guardrail (`#224`, `#225`), longitudinal analysis, Home Overview (`#44`), and authenticated CSV export `GET /api/export` (`#226`). See [product direction](product-direction.md) for sequencing and the analysis and Home Overview work items.
+1. **Shipped Foundation**: Intake PWA (`/`), Activity Log (`/activity`), IndexedDB outbox and dead-letter queue, USD, CAD, TWD, HKD, and VND currency entry with a manual `fx_rate` for CAD, TWD, HKD, and VND, direct Cloudflare Pages Functions (`POST /api/transactions`, `GET /api/transactions`, `DELETE /api/transactions/:id`, `GET /api/merchants`, `GET /api/export`), monthly and category analysis, D1 schema migrations (`0000` through `0009`), D1 rate limiting, and historical backfill tooling.
+2. **Planned (Horizon 1 and Horizon 2)**: Non-card `Checking`/`e-Transfer` rails and ring-fenced `Property / CAD` (`#63`), Asia local-date boundaries (`#216`), trip tagging and store guardrail (`#224`, `#225`), longitudinal analysis, and Home Overview (`#44`). See [product direction](product-direction.md) for sequencing and the analysis and Home Overview work items.
 3. **Retired (Not Planned)**: Multi-tenancy (`#21`, `#22`, `#23`) and ongoing Google Sheets sync automation are retired in favor of a single-user personal workflow.

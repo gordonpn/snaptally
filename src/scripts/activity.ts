@@ -107,6 +107,7 @@ export function activityView() {
     limit: DEFAULT_PAGE_LIMIT,
     loading: false,
     loadingMore: false,
+    downloading: false,
     error: null as string | null,
     deleteError: null as string | null,
     showingCached: false,
@@ -198,6 +199,47 @@ export function activityView() {
 
     refresh(): void {
       this.loadInitial();
+    },
+
+    async downloadCsv(): Promise<void> {
+      if (this.downloading) {
+        return;
+      }
+      this.error = null;
+      if (!this.token.trim()) {
+        this.error = "Add an API token in Settings before downloading.";
+        return;
+      }
+      this.downloading = true;
+      let objectUrl: string | undefined;
+      try {
+        const response = await fetch("/api/export", {
+          headers: { Authorization: `Bearer ${this.token.trim()}` },
+        });
+        if (!response.ok) {
+          this.error =
+            response.status === 401 || response.status === 403
+              ? "Unauthorized. Please configure your API token in Settings on the home page."
+              : `CSV download failed (${response.status}).`;
+          return;
+        }
+        const blob = await response.blob();
+        objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = "snaptally-transactions.csv";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } catch {
+        this.error = "CSV download failed.";
+      } finally {
+        this.downloading = false;
+        if (objectUrl !== undefined) {
+          const revokeUrl = objectUrl;
+          setTimeout(() => URL.revokeObjectURL(revokeUrl), 0);
+        }
+      }
     },
 
     setBucket(bucket: string): void {

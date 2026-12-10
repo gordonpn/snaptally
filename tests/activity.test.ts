@@ -936,4 +936,100 @@ describe("activityView", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("downloads the CSV snapshot and reports a missing token or a failed response", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    const originalDocument = globalThis.document;
+    const clicks: string[] = [];
+    let fetched = 0;
+    try {
+      URL.createObjectURL = () => "blob:csv";
+      URL.revokeObjectURL = () => undefined;
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: {
+          createElement() {
+            return {
+              href: "",
+              download: "",
+              click() {
+                clicks.push(this.download);
+              },
+              remove() {
+                return undefined;
+              },
+            };
+          },
+          body: { appendChild() {} },
+        },
+      });
+
+      const missing = activityView();
+      await missing.downloadCsv();
+      assert.equal(missing.error, "Add an API token in Settings before downloading.");
+      assert.equal(fetched, 0);
+
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        fetched += 1;
+        const header = (init?.headers as { Authorization?: string } | undefined)?.Authorization;
+        assert.equal(header, "Bearer export-token");
+        return new Response("id\r\n", { status: 200, headers: { "Content-Type": "text/csv" } });
+      }) as typeof fetch;
+      const saved = activityView();
+      saved.token = "export-token";
+      saved.error = "old error";
+      await saved.downloadCsv();
+      assert.equal(saved.error, null);
+      assert.equal(saved.downloading, false);
+      assert.deepEqual(clicks, ["snaptally-transactions.csv"]);
+
+      globalThis.fetch = (async () => new Response("no", { status: 500 })) as typeof fetch;
+      const failed = activityView();
+      failed.token = "export-token";
+      failed.error = "old error";
+      await failed.downloadCsv();
+      assert.equal(failed.error, "CSV download failed (500).");
+      assert.equal(failed.downloading, false);
+
+      globalThis.fetch = (async () => {
+        throw new Error("offline");
+      }) as typeof fetch;
+      const offline = activityView();
+      offline.token = "export-token";
+      await offline.downloadCsv();
+      assert.equal(offline.error, "CSV download failed.");
+
+      globalThis.fetch = (async () => new Response("no", { status: 401 })) as typeof fetch;
+      const unauthorized = activityView();
+      unauthorized.token = "export-token";
+      await unauthorized.downloadCsv();
+      assert.match(unauthorized.error ?? "", /Unauthorized/);
+
+      const pending = Promise.withResolvers<Response>();
+      let calls = 0;
+      globalThis.fetch = (() => {
+        calls += 1;
+        return pending.promise;
+      }) as typeof fetch;
+      const busy = activityView();
+      busy.token = "export-token";
+      const first = busy.downloadCsv();
+      await Promise.resolve();
+      await busy.downloadCsv();
+      assert.equal(calls, 1);
+      pending.resolve(new Response("id\r\n", { status: 200 }));
+      await first;
+      assert.equal(busy.downloading, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: originalDocument,
+      });
+    }
+  });
 });
