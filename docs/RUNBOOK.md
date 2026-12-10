@@ -225,7 +225,7 @@ curl -sI http://tally.gordon-pn.com | grep -E "HTTP/|location:"
 
 Browser storage mechanisms (`localStorage`, `IndexedDB`, and Service Worker cache) are strictly isolated by origin (`scheme://host:port`):
 
-- **Offline Outbox**: Transactions queued in IndexedDB on the previous Pages origin (`https://snaptally-5wq.pages.dev`) cannot be accessed by `https://tally.gordon-pn.com`. Operators and users should ensure the app is online on the previous origin so all queued transactions synchronize before migrating. If pending or failed rows still remain, copy IndexedDB database `snaptally_db` stores `outbox` and `dead_letter_queue`, or localStorage keys `snaptally_outbox_fallback` and `snaptally_dlq_fallback`, before leaving that origin. The Activity CSV download is only the D1 snapshot.
+- **Offline Outbox**: Transactions queued in IndexedDB on the previous Pages origin (`https://snaptally-5wq.pages.dev`) cannot be accessed by `https://tally.gordon-pn.com`. Operators and users should ensure the app is online on the previous origin so all queued transactions synchronize before migrating. Before leaving that origin, copy both IndexedDB database `snaptally_db` stores `outbox` and `dead_letter_queue` and localStorage keys `snaptally_outbox_fallback` and `snaptally_dlq_fallback`, even when Sync Status is empty. A row saved while IndexedDB could not open stays in those keys after IndexedDB works again, and Sync Status does not show it. The Activity CSV download is only the D1 snapshot.
 - **Client Authentication**: The `API_BEARER_TOKEN` stored in `localStorage` does not transfer across origins. When accessing `https://tally.gordon-pn.com` for the first time, open **Settings** (gear icon) and configure the API bearer token.
 - **Old Origin Access**: If unsynced offline records remain on `https://snaptally-5wq.pages.dev`, users can navigate back to that origin to sync them.
 
@@ -651,7 +651,7 @@ browser's dead-letter queue. **Retry** restores the selected transaction to the
 outbox and triggers sync. **Discard** permanently removes it after confirmation.
 Review the rejection reason before retrying; an unchanged invalid payload can be
 quarantined again. Failed-item counts and warnings are restored from browser storage on reload.
-These records are local to the device and browser, so clearing site data removes them. Before Discard or clearing site data, copy `snaptally_db` stores `outbox` and `dead_letter_queue`, or localStorage keys `snaptally_outbox_fallback` and `snaptally_dlq_fallback`, when those rows still need to be kept. The Activity CSV is the server snapshot and does not include them.
+These records are local to the device and browser, so clearing site data removes them. Before Discard or clearing site data, copy both `snaptally_db` stores `outbox` and `dead_letter_queue` and localStorage keys `snaptally_outbox_fallback` and `snaptally_dlq_fallback`, even when Sync Status is empty. A fallback row written while IndexedDB could not open is not shown after IndexedDB works again. The Activity CSV is the server snapshot and does not include either copy.
 
 Retry resets the selected record's retry state without bypassing other pending
 records' backoff. The drawer shows the full retry total and any recorded HTTP

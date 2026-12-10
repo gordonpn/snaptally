@@ -204,7 +204,7 @@ Google Sheets sync has been retired from SnapTally's workflow; historical record
 Records that have not reached D1 are copied from the device before a migration or before site data is cleared:
 
 1. Open the app on the current origin while online and let Sync Status finish. Rows that sync are included in the next CSV download.
-2. If pending or failed rows remain, copy them before Discard or clearing site data. IndexedDB database `snaptally_db` stores them in `outbox` and `dead_letter_queue`. When IndexedDB is unavailable, the same payloads are in localStorage keys `snaptally_outbox_fallback` and `snaptally_dlq_fallback`.
+2. Before Discard or clearing site data, copy both storage copies even when Sync Status shows nothing pending. IndexedDB database `snaptally_db` stores `outbox` and `dead_letter_queue`. localStorage keys `snaptally_outbox_fallback` and `snaptally_dlq_fallback` can still hold a row that was saved while IndexedDB could not open. After IndexedDB works again, Sync Status reads only IndexedDB, so an empty drawer does not prove those keys are empty.
 3. Historical sheet rows already imported by backfill are in D1 and in the CSV. Sheets that were never imported stay outside this download and are imported only by the backfill workflow.
 
 Retrying an unchanged rejected payload can quarantine it again. Keep the copied JSON until the row is intentionally discarded.
