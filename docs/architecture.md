@@ -199,7 +199,15 @@ See [docs/product-direction.md](product-direction.md) for active Horizon priorit
 
 Google Sheets sync has been retired from SnapTally's workflow; historical records were imported into D1 and SnapTally serves as the sole system of record.
 
-`GET /api/export` downloads that server snapshot as CSV. Optional `from` and `to` bounds limit which stored dates are included and do not modify rows. Pending and failed records in the on-device outbox and dead-letter queue are not in the file until they sync. The download is not an off-site backup.
+`GET /api/export` downloads that server snapshot as CSV. Optional `from` and `to` bounds limit which stored dates are included and do not modify rows. The download is not an off-site backup. A full remote SQL dump remains `pnpm wrangler d1 export` in the runbook.
+
+Records that have not reached D1 are copied from the device before a migration or before site data is cleared:
+
+1. Open the app on the current origin while online and let Sync Status finish. Rows that sync are included in the next CSV download.
+2. If pending or failed rows remain, copy them before Discard or clearing site data. IndexedDB database `snaptally_db` stores them in `outbox` and `dead_letter_queue`. When IndexedDB is unavailable, the same payloads are in localStorage keys `snaptally_outbox_fallback` and `snaptally_dlq_fallback`.
+3. Historical sheet rows already imported by backfill are in D1 and in the CSV. Sheets that were never imported stay outside this download and are imported only by the backfill workflow.
+
+Retrying an unchanged rejected payload can quarantine it again. Keep the copied JSON until the row is intentionally discarded.
 
 ## Free Tier Operational Capacity
 

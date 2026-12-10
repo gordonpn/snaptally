@@ -14,7 +14,7 @@ Logging transactions at checkout using full spreadsheet applications or heavy pe
 - USD and CAD transaction entry, retained while queued offline and synchronized in the selected currency.
 - Planned monthly Conscious Spending Plan budget analysis, burn-rate pacing, and sinking fund balance tracking.
 - Zero server maintenance and durable persistence on Cloudflare edge infrastructure.
-- Authenticated CSV download of the server transaction snapshot from Activity. Pending on-device outbox rows are not included, and the file is not an off-site backup.
+- Authenticated CSV download of the server transaction snapshot from Activity. Pending and failed on-device rows are not included. Copy them from device storage before migration or site-data removal, as described in the architecture page. The file is not an off-site backup.
 
 ## Tech Stack
 
