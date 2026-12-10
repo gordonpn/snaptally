@@ -538,6 +538,23 @@ export async function clearDeadLetterQueue(): Promise<void> {
 }
 
 /**
+ * Discards every local outbox and dead-letter row, including storage fallbacks.
+ */
+export async function discardLocalQueues(): Promise<void> {
+  await clearOutbox();
+  await clearDeadLetterQueue();
+  memoryFallback = [];
+  memoryDlqFallback = [];
+  for (const key of [FALLBACK_STORAGE_KEY, DLQ_FALLBACK_STORAGE_KEY]) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // Storage restricted or unavailable
+    }
+  }
+}
+
+/**
  * Restores a quarantined dead-letter transaction back to the active outbox for retry.
  */
 export async function requeueDeadLetterItem(id: string): Promise<void> {
