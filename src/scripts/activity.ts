@@ -43,6 +43,8 @@ interface TransactionsApiResponse {
 
 const DEFAULT_PAGE_LIMIT = 20;
 const DELETE_TIMEOUT_MS = 15_000;
+const DOWNLOAD_TIMEOUT_MS = 15_000;
+const DOWNLOAD_BODY_TIMEOUT_MS = 60_000;
 export const ACTIVITY_CACHE_KEY = "snaptally_activity_cache";
 
 async function cacheOwner(token: string): Promise<string> {
@@ -107,7 +109,9 @@ export function activityView() {
     limit: DEFAULT_PAGE_LIMIT,
     loading: false,
     loadingMore: false,
+    downloading: false,
     error: null as string | null,
+    downloadError: null as string | null,
     deleteError: null as string | null,
     showingCached: false,
     pendingDeleteTx: null as ActivityTransaction | null,
@@ -198,6 +202,60 @@ export function activityView() {
 
     refresh(): void {
       this.loadInitial();
+    },
+
+    async downloadCsv(): Promise<void> {
+      if (this.downloading) {
+        return;
+      }
+      this.downloadError = null;
+      if (!this.token.trim()) {
+        this.downloadError = "Add an API token in Settings before downloading.";
+        return;
+      }
+      this.downloading = true;
+      let objectUrl: string | undefined;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
+      let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const response = await fetch("/api/export", {
+          headers: { Authorization: `Bearer ${this.token.trim()}` },
+          signal: controller.signal,
+        });
+        // Headers arrived. A slow file may continue. A stalled body still has a deadline.
+        clearTimeout(timer);
+        if (!response.ok) {
+          this.downloadError =
+            response.status === 401 || response.status === 403
+              ? "Unauthorized. Please configure your API token in Settings on the home page."
+              : `CSV download failed (${response.status}).`;
+          return;
+        }
+        bodyTimer = setTimeout(() => controller.abort(), DOWNLOAD_BODY_TIMEOUT_MS);
+        const blob = await response.blob();
+        objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = "snaptally-transactions.csv";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } catch {
+        this.downloadError = controller.signal.aborted
+          ? "CSV download timed out."
+          : "CSV download failed.";
+      } finally {
+        clearTimeout(timer);
+        if (bodyTimer !== undefined) {
+          clearTimeout(bodyTimer);
+        }
+        this.downloading = false;
+        if (objectUrl !== undefined) {
+          const revokeUrl = objectUrl;
+          setTimeout(() => URL.revokeObjectURL(revokeUrl), 0);
+        }
+      }
     },
 
     setBucket(bucket: string): void {

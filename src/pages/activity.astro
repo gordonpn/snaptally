@@ -1,6 +1,7 @@
 ---
 import {
   IconArrowLeft,
+  IconDownload,
   IconReceipt2,
   IconRefresh,
   IconSearch,
@@ -33,6 +34,15 @@ import Layout from "../layouts/Layout.astro";
       </div>
 
       <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="w-11 h-11 rounded-full neu-raised-sm neu-pressed flex items-center justify-center text-neu-text transition-all min-h-[44px] min-w-[44px]"
+          @click="downloadCsv()"
+          aria-label="Download all transactions as CSV"
+          :disabled="downloading"
+        >
+          <IconDownload class="w-5 h-5" />
+        </button>
         <button
           type="button"
           class="w-11 h-11 rounded-full neu-raised-sm neu-pressed flex items-center justify-center text-neu-text transition-all min-h-[44px] min-w-[44px]"
@@ -155,6 +165,21 @@ import Layout from "../layouts/Layout.astro";
           type="button"
           class="text-xs font-bold text-primary underline min-h-[44px] min-w-[44px] flex items-center justify-center"
           @click="refresh()"
+        >
+          Retry
+        </button>
+      </div>
+    </template>
+
+    <!-- Download Error Banner -->
+    <template x-if="downloadError">
+      <div class="flex-none rounded-xl neu-inset border-l-4 border-error p-3 my-2 text-xs text-neu-text flex items-center justify-between gap-2" role="alert">
+        <span class="flex-1" x-text="downloadError"></span>
+        <button
+          type="button"
+          x-show="hasToken"
+          class="text-xs font-bold text-primary underline min-h-[44px] min-w-[44px] flex items-center justify-center"
+          @click="downloadCsv()"
         >
           Retry
         </button>

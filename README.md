@@ -14,7 +14,7 @@ Logging transactions at checkout using full spreadsheet applications or heavy pe
 - USD and CAD transaction entry, retained while queued offline and synchronized in the selected currency.
 - Planned monthly Conscious Spending Plan budget analysis, burn-rate pacing, and sinking fund balance tracking.
 - Zero server maintenance and durable persistence on Cloudflare edge infrastructure.
-- Planned authenticated CSV export for local backups.
+- Authenticated CSV download of the server transaction snapshot from Activity. Pending and failed on-device rows are not included. Copy them from device storage before migration or site-data removal, as described in the architecture page. The file is not an off-site backup.
 
 ## Tech Stack
 
@@ -39,6 +39,7 @@ snaptally/
 │   └── api/
 │       ├── _middleware.ts    # Shared auth and D1 rate-limiting guard
 │       ├── auth.ts           # Timing-safe Bearer token validation
+│       ├── export.ts         # GET /api/export CSV snapshot
 │       ├── client-ip.ts      # Trusted client network hashing for rate limits
 │       ├── logger.ts         # Structured redacting JSON logger
 │       ├── merchants.ts      # GET /api/merchants Pages Function handler

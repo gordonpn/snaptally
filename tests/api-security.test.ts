@@ -483,6 +483,8 @@ describe("API rate limiting and audit context", () => {
       for (const path of [
         "/api/analysis/monthly",
         "/api/analysis/categories",
+        "/api/export",
+        "/api/export/",
         "/api/transactions/tx-1",
         "/api/transactions/tx-1/",
         `/api/transactions/${"a".repeat(129)}`,
@@ -519,7 +521,7 @@ describe("API rate limiting and audit context", () => {
         (await onRequest(context(new Request("https://example.com/api/unknown")))).status,
         200,
       );
-      assert.equal(nextCalled, 7);
+      assert.equal(nextCalled, 9);
     } finally {
       sqlite.close();
     }
