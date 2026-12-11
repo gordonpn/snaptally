@@ -1192,6 +1192,8 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
     form.isCustomCard = false;
     form.outboxCount = 1;
     form.deadLetterCount = 1;
+    form.syncError = "Saved transactions will retry.";
+    form.queueError = "Unable to retry this transaction.";
     form.pendingTransactions = [
       {
         id: "pending-1",
@@ -1218,11 +1220,53 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
       assert.strictEqual(form.card, "");
       assert.strictEqual(form.outboxCount, 0);
       assert.strictEqual(form.deadLetterCount, 0);
+      assert.strictEqual(form.syncError, "");
+      assert.strictEqual(form.queueError, "");
       assert.deepStrictEqual(form.pendingTransactions, []);
       assert.deepStrictEqual(form.recentTransactions, []);
       assert.deepStrictEqual(form.frequentMerchants, DEFAULT_FREQUENT_MERCHANTS);
       assert.deepStrictEqual(form.allMerchants, DEFAULT_FREQUENT_MERCHANTS);
     } finally {
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+    }
+  });
+
+  it("keeps saved rows visible when a confirmed discard cannot open IndexedDB", async () => {
+    mockStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([pendingQueueItem()]));
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.outboxCount = 1;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open: () => {
+          const request: { onerror?: (ev: unknown) => void; error?: Error } = {
+            error: new Error("IDB open blocked"),
+          };
+          setTimeout(() => request.onerror?.({}), 0);
+          return request;
+        },
+      },
+    });
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => true });
+    try {
+      await form.saveToken();
+      assert.strictEqual(form.outboxCount, 1);
+      assert.strictEqual(form.syncError, "Unable to discard saved transactions.");
+      assert.strictEqual(mockStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("pending-1"), true);
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    } finally {
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
       if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
       else Reflect.deleteProperty(globalThis, "confirm");
     }
@@ -1358,6 +1402,37 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
     }
   });
 
+  it("removes account caches before the purge waits for sync", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Amex Gold"]));
+    mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ cached: true }));
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.merchant = "Secret Cafe";
+    form.customMerchantInput = "Secret Cafe";
+    form.merchantUserSelected = true;
+    form.authenticationFailed = true;
+    form.cards = ["Amex Gold"];
+    const gate = Promise.withResolvers<SyncResult>();
+    form.syncTask = gate.promise;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    const clearing = form.saveToken();
+    assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(ACTIVITY_CACHE_KEY), null);
+    assert.strictEqual(form.merchant, "");
+    assert.strictEqual(form.customMerchantInput, "");
+    assert.strictEqual(form.merchantUserSelected, false);
+    assert.strictEqual(form.authenticationFailed, false);
+    assert.deepStrictEqual(form.cards, []);
+    gate.resolve({ syncedCount: 0, failedCount: 0, unauthorized: false });
+    await clearing;
+    assert.strictEqual(form.purgingToken, false);
+  });
+
   it("still purges caches when the in-flight sync rejects", async () => {
     mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
     mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
@@ -1380,9 +1455,9 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
     const gate = Promise.withResolvers<SyncResult>();
     form.syncTask = gate.promise;
     const originalFetch = globalThis.fetch;
-    let fetches = 0;
-    globalThis.fetch = () => {
-      fetches += 1;
+    const urls: string[] = [];
+    globalThis.fetch = (input) => {
+      urls.push(String(input));
       return Promise.resolve(
         new Response(JSON.stringify({ merchants: ["New Cafe"], transactions: [] }), {
           status: 200,
@@ -1409,7 +1484,7 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
       }
       assert.strictEqual(form.token, "second-token");
       assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "second-token");
-      assert.ok(fetches > 0);
+      assert.deepStrictEqual(urls, ["/api/merchants?limit=100", "/api/transactions?limit=50"]);
       assert.deepStrictEqual(form.frequentMerchants, ["New Cafe"]);
     } finally {
       globalThis.fetch = originalFetch;

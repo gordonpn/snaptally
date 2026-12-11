@@ -4,9 +4,13 @@ import {
   clearDeadLetterQueue,
   clearOutbox,
   clearRetryTimer,
+  DLQ_STORE_NAME,
+  discardLocalQueues,
+  FALLBACK_STORAGE_KEY,
   getDeadLetterQueue,
   getOutbox,
   type OutboxItem,
+  STORE_NAME,
   saveOutboxItem,
   syncOutbox,
 } from "../src/scripts/outbox.ts";
@@ -30,6 +34,215 @@ function createPending(): OutboxItem {
     created_at: "2026-10-20T12:00:00Z",
   };
 }
+
+type DiscardDatabase = {
+  transaction: () => {
+    objectStore: (name: string) => { clear: () => Record<string, never> };
+    oncomplete: (() => void) | null;
+    onabort: (() => void) | null;
+    onerror: (() => void) | null;
+    error: Error | null;
+  };
+  close: () => void;
+};
+
+function installStorage(): () => void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const items = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        items.set(key, value);
+      },
+      removeItem: (key: string) => {
+        items.delete(key);
+      },
+    },
+  });
+  return () => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  };
+}
+
+function installIndexedDb(factory: () => DiscardDatabase): () => void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const db = factory();
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        const request: { result: typeof db; onsuccess?: () => void } = { result: db };
+        setTimeout(() => request.onsuccess?.(), 0);
+        return request;
+      },
+    },
+  });
+  return () => {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else Reflect.deleteProperty(globalThis, "indexedDB");
+  };
+}
+
+it("commits both queue stores and then drops fallback keys", async () => {
+  const cleared: string[] = [];
+  const restoreStorage = installStorage();
+  const restore = installIndexedDb(() => ({
+    transaction: () => {
+      const tx: ReturnType<DiscardDatabase["transaction"]> = {
+        objectStore(name: string) {
+          return {
+            clear() {
+              cleared.push(name);
+              setTimeout(() => tx.oncomplete?.(), 0);
+              return {};
+            },
+          };
+        },
+        oncomplete: null,
+        onabort: null,
+        onerror: null,
+        error: null,
+      };
+      return tx;
+    },
+    close() {},
+  }));
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await discardLocalQueues();
+    assert.deepEqual(cleared, [STORE_NAME, DLQ_STORE_NAME]);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY), null);
+  } finally {
+    restore();
+    restoreStorage();
+  }
+});
+
+it("leaves fallback keys when the discard transaction aborts", async () => {
+  const restoreStorage = installStorage();
+  const restore = installIndexedDb(() => ({
+    transaction: () => {
+      const tx: ReturnType<DiscardDatabase["transaction"]> = {
+        objectStore() {
+          return {
+            clear() {
+              setTimeout(() => tx.onabort?.(), 0);
+              return {};
+            },
+          };
+        },
+        oncomplete: null,
+        onabort: null,
+        onerror: null,
+        error: new Error("quota"),
+      };
+      return tx;
+    },
+    close() {},
+  }));
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await assert.rejects(() => discardLocalQueues(), /quota/);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    restore();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("keeps fallback rows when IndexedDB exists but will not open", async () => {
+  const failingIndexedDB = {
+    open: () => {
+      const req: { onerror?: (ev: unknown) => void; error?: Error } = {
+        error: new Error("IDB open blocked"),
+      };
+      setTimeout(() => req.onerror?.({}), 0);
+      return req;
+    },
+  };
+  const originalIDB = globalThis.indexedDB;
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: failingIndexedDB,
+  });
+  try {
+    const saved = await saveOutboxItem({ ...createPending(), id: "blocked-open" });
+    assert.equal(saved, false);
+    await assert.rejects(() => discardLocalQueues(), /IDB open blocked/);
+    const remaining = await getOutbox();
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0]?.id, "blocked-open");
+  } finally {
+    await clearOutbox();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: originalIDB,
+    });
+  }
+});
+
+it("rejects a discard when IndexedDB open is blocked", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const restoreStorage = installStorage();
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        const request: { onblocked?: () => void } = {};
+        setTimeout(() => request.onblocked?.(), 0);
+        return request;
+      },
+    },
+  });
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await assert.rejects(() => discardLocalQueues(), /IndexedDB open blocked/);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else Reflect.deleteProperty(globalThis, "indexedDB");
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("waits for the sync lock before discarding queues", async () => {
+  await clearOutbox();
+  await clearDeadLetterQueue();
+  await saveOutboxItem(createPending());
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      locks: {
+        async request(name: string, callback: () => Promise<void>): Promise<void> {
+          assert.equal(name, "snaptally-outbox-sync");
+          await held;
+          await callback();
+        },
+      },
+    },
+  });
+  const discarding = discardLocalQueues();
+  await new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+  assert.equal((await getOutbox()).length, 1);
+  release();
+  await discarding;
+  assert.deepStrictEqual(await getOutbox(), []);
+});
 
 for (const status of [undefined, 201, 400]) {
   it(`releases the sync lock after a stalled ${status ?? "request"} and respects committed responses`, async (t) => {
