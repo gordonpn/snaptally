@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { ACTIVITY_CACHE_KEY } from "../src/scripts/activity.ts";
 import {
   CARDS_STORAGE_KEY,
   COLOR_SCHEME_STORAGE_KEY,
@@ -21,7 +22,13 @@ import {
   clearDeadLetterQueue,
   clearOutbox,
   clearRetryTimer,
+  DLQ_FALLBACK_STORAGE_KEY,
+  discardLocalQueues,
+  FALLBACK_STORAGE_KEY,
+  getDeadLetterQueue,
   getOutbox,
+  type SyncResult,
+  saveOutboxItem,
   type TransactionCurrency,
 } from "../src/scripts/outbox.ts";
 
@@ -79,6 +86,150 @@ async function submitAndSync(form: ReturnType<typeof intakeForm>): Promise<boole
   const accepted = await form.submitTransaction();
   await form.syncTask;
   return accepted;
+}
+
+function pendingQueueItem(id = "pending-1") {
+  return {
+    id,
+    date: "2026-10-02",
+    card: "Amex Gold",
+    parent_bucket: "Guilt-Free",
+    subcategory: "Dining",
+    merchant: "Cafe",
+    gross_amount: 5,
+    reimbursement: 0,
+    created_at: "2026-10-02T00:00:00.000Z",
+  };
+}
+
+function failedQueueItem(id = "failed-1") {
+  return {
+    id,
+    payload: pendingQueueItem(id),
+    error_reason: "network",
+    failed_at: "2026-10-02T00:00:00.000Z",
+    retry_count: 1,
+  };
+}
+
+function installPausableDatabase(pauseOnOpen: number): {
+  paused: Promise<void>;
+  releasePausedOpen: () => void;
+  restore: () => void;
+} {
+  const stores = new Map<string, Map<string, { id: string }>>();
+  let opens = 0;
+  let releasePausedOpen = (): void => {};
+  let markPaused = (): void => {};
+  const paused = new Promise<void>((resolve) => {
+    markPaused = resolve;
+  });
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open(): { result: unknown; onsuccess?: () => void } {
+        opens += 1;
+        const request: { result: unknown; onsuccess?: () => void } = {
+          result: {
+            close(): void {},
+            objectStoreNames: { contains: () => true },
+            transaction(names: string | string[]) {
+              const selected = typeof names === "string" ? [names] : names;
+              for (const name of selected) {
+                if (!stores.has(name)) stores.set(name, new Map());
+              }
+              const tx: { oncomplete: (() => void) | null } = { oncomplete: null };
+              let pending = 0;
+              const finish = (): void => {
+                pending -= 1;
+                if (pending === 0) queueMicrotask(() => tx.oncomplete?.());
+              };
+              return {
+                get oncomplete() {
+                  return tx.oncomplete;
+                },
+                set oncomplete(value: (() => void) | null) {
+                  tx.oncomplete = value;
+                },
+                onabort: null,
+                onerror: null,
+                error: null,
+                objectStore(name: string) {
+                  const store = stores.get(name);
+                  if (!store) throw new Error(`Store outside transaction: ${name}`);
+                  return {
+                    put(item: { id: string }) {
+                      pending += 1;
+                      const req: { onsuccess?: () => void } = {};
+                      queueMicrotask(() => {
+                        store.set(item.id, item);
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                    getAll() {
+                      pending += 1;
+                      const req: { result: unknown[]; onsuccess?: () => void } = {
+                        result: [...store.values()],
+                      };
+                      queueMicrotask(() => {
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                    clear() {
+                      pending += 1;
+                      const req: { onsuccess?: () => void } = {};
+                      queueMicrotask(() => {
+                        store.clear();
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                    delete(id: string) {
+                      pending += 1;
+                      const req: { onsuccess?: () => void } = {};
+                      queueMicrotask(() => {
+                        store.delete(id);
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                  };
+                },
+              };
+            },
+          },
+        };
+        const fire = (): void => {
+          request.onsuccess?.();
+        };
+        if (opens === pauseOnOpen) {
+          releasePausedOpen = fire;
+          markPaused();
+        } else {
+          queueMicrotask(fire);
+        }
+        return request;
+      },
+    },
+  });
+
+  return {
+    paused,
+    releasePausedOpen: () => releasePausedOpen(),
+    restore() {
+      if (original) Object.defineProperty(globalThis, "indexedDB", original);
+      else Reflect.deleteProperty(globalThis, "indexedDB");
+    },
+  };
 }
 
 function recentMerchant(overrides: Partial<RecentTransaction> = {}): RecentTransaction {
@@ -878,11 +1029,11 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
     assert.strictEqual(form.hasToken, true);
   });
 
-  it("saves token to localStorage and updates state", () => {
+  it("saves token to localStorage and updates state", async () => {
     const form = intakeForm();
     form.openSettings();
     form.settingsTokenInput = "new-bearer-token";
-    form.saveToken();
+    await form.saveToken();
 
     assert.strictEqual(form.token, "new-bearer-token");
     assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "new-bearer-token");
@@ -890,7 +1041,7 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
     assert.strictEqual(form.hasToken, true);
   });
 
-  it("removes token from localStorage and resets merchants and transactions while preserving cards", () => {
+  it("removes token from localStorage and resets merchants, transactions, and cards", async () => {
     mockStorage.setItem(TOKEN_STORAGE_KEY, "existing-token");
     mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Amex Gold"]));
     const form = intakeForm();
@@ -916,17 +1067,18 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
 
     form.openSettings();
     form.settingsTokenInput = "   ";
-    form.saveToken();
+    await form.saveToken();
 
     assert.strictEqual(form.token, "");
     assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
-    assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), JSON.stringify(["Amex Gold"]));
+    assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
     assert.strictEqual(form.hasToken, false);
     assert.deepStrictEqual(form.frequentMerchants, DEFAULT_FREQUENT_MERCHANTS);
     assert.deepStrictEqual(form.recentTransactions, []);
-    assert.deepStrictEqual(form.cards, ["Amex Gold"]);
-    assert.strictEqual(form.card, "Amex Gold");
-    assert.strictEqual(form.isCustomCard, false);
+    assert.deepStrictEqual(form.cards, []);
+    assert.strictEqual(form.card, "");
+    assert.strictEqual(form.isCustomCard, true);
+    assert.strictEqual(form.autoCustomCard, true);
   });
 
   it("cancels settings without saving when closeSettings is called", () => {
@@ -943,7 +1095,7 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
     assert.strictEqual(form.settingsTokenInput, "initial-token");
   });
 
-  it("handles storage exceptions gracefully when localStorage is restricted", () => {
+  it("handles storage exceptions gracefully when localStorage is restricted", async () => {
     Object.defineProperty(globalThis, "localStorage", {
       value: {
         getItem() {
@@ -966,9 +1118,701 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
 
     form.openSettings();
     form.settingsTokenInput = "token-without-crash";
-    form.saveToken();
+    await form.saveToken();
     assert.strictEqual(form.token, "token-without-crash");
     assert.strictEqual(form.isSettingsOpen, false);
+  });
+
+  it("clears account caches and in-memory lists while keeping theme and fx rates", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Secret Card"]));
+    mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ cached: true }));
+    mockStorage.setItem(THEME_STYLE_STORAGE_KEY, "flat");
+    mockStorage.setItem(COLOR_SCHEME_STORAGE_KEY, "dark");
+    mockStorage.setItem(FX_RATES_STORAGE_KEY, JSON.stringify({ EUR: 1.2 }));
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.cards = ["Secret Card"];
+    form.allMerchants = ["Secret Cafe", "Only Here"];
+    form.frequentMerchants = ["Secret Cafe"];
+    form.recentTransactions = [recentMerchant({ merchant: "Secret Cafe" })];
+    form.cardHistoryTransactions = [recentMerchant({ merchant: "Secret Cafe" })];
+    form.recentlySyncedTransactions = [recentMerchant({ merchant: "Secret Cafe" })];
+    form.openSettings();
+    form.settingsTokenInput = "";
+
+    await form.saveToken();
+
+    assert.strictEqual(form.token, "");
+    assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(ACTIVITY_CACHE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(THEME_STYLE_STORAGE_KEY), "flat");
+    assert.strictEqual(mockStorage.getItem(COLOR_SCHEME_STORAGE_KEY), "dark");
+    assert.strictEqual(mockStorage.getItem(FX_RATES_STORAGE_KEY), JSON.stringify({ EUR: 1.2 }));
+    assert.deepStrictEqual(form.frequentMerchants, DEFAULT_FREQUENT_MERCHANTS);
+    assert.deepStrictEqual(form.recentTransactions, []);
+    assert.deepStrictEqual(form.cardHistoryTransactions, []);
+    assert.deepStrictEqual(form.recentlySyncedTransactions, []);
+    assert.deepStrictEqual(form.allMerchants, DEFAULT_FREQUENT_MERCHANTS);
+    assert.deepStrictEqual(form.cards, []);
+  });
+
+  it("does not throw when localStorage is missing or throws while clearing the token", async () => {
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.cards = ["Secret Card"];
+    form.allMerchants = ["Secret Cafe"];
+    form.frequentMerchants = ["Secret Cafe"];
+    form.recentTransactions = [recentMerchant()];
+    form.openSettings();
+    form.settingsTokenInput = "";
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+
+    await form.saveToken();
+    await discardLocalQueues();
+
+    assert.strictEqual(form.token, "");
+    assert.deepStrictEqual(form.cards, []);
+    assert.deepStrictEqual(form.allMerchants, DEFAULT_FREQUENT_MERCHANTS);
+    assert.deepStrictEqual(form.frequentMerchants, DEFAULT_FREQUENT_MERCHANTS);
+    assert.deepStrictEqual(form.recentTransactions, []);
+
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem(): string | null {
+          throw new Error("SecurityError: Access denied");
+        },
+        setItem(): void {
+          throw new Error("QuotaExceededError");
+        },
+        removeItem(): void {
+          throw new Error("SecurityError");
+        },
+      },
+    });
+    form.token = "secret-token";
+    form.cards = ["Secret Card"];
+    form.allMerchants = ["Secret Cafe"];
+    form.openSettings();
+    form.settingsTokenInput = "   ";
+    await form.saveToken();
+    assert.strictEqual(form.token, "");
+    assert.deepStrictEqual(form.cards, []);
+    assert.deepStrictEqual(form.allMerchants, DEFAULT_FREQUENT_MERCHANTS);
+
+    const backing = new Map<string, string>([
+      [FALLBACK_STORAGE_KEY, JSON.stringify([pendingQueueItem()])],
+      [DLQ_FALLBACK_STORAGE_KEY, JSON.stringify([failedQueueItem()])],
+    ]);
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem(key: string): string | null {
+          return backing.get(key) ?? null;
+        },
+        setItem(): void {
+          throw new Error("QuotaExceededError");
+        },
+        removeItem(): void {
+          throw new Error("SecurityError");
+        },
+      },
+    });
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => true });
+    try {
+      form.token = "secret-token";
+      form.openSettings();
+      form.settingsTokenInput = "";
+      await form.saveToken();
+      assert.strictEqual(form.token, "");
+      assert.deepStrictEqual(form.cards, []);
+    } finally {
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+    }
+  });
+
+  for (const source of ["outbox", "dead-letter"] as const) {
+    it(`keeps ${source} fallback rows when clearing the token is cancelled`, async () => {
+      const pendingRaw = JSON.stringify([pendingQueueItem()]);
+      const failedRaw = JSON.stringify([failedQueueItem()]);
+      if (source === "outbox") {
+        mockStorage.setItem(FALLBACK_STORAGE_KEY, pendingRaw);
+      } else {
+        mockStorage.setItem(DLQ_FALLBACK_STORAGE_KEY, failedRaw);
+      }
+      mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+      mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+      mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Secret Card"]));
+      mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ cached: true }));
+      const form = intakeForm();
+      form.token = "secret-token";
+      form.cards = ["Secret Card"];
+      form.allMerchants = ["Secret Cafe"];
+      form.openSettings();
+      form.settingsTokenInput = "";
+      let asked = false;
+      const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+      Object.defineProperty(globalThis, "confirm", {
+        configurable: true,
+        value: () => {
+          asked = true;
+          return false;
+        },
+      });
+      try {
+        await form.saveToken();
+        assert.strictEqual(asked, true);
+        assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+        assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+        assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+        assert.strictEqual(mockStorage.getItem(ACTIVITY_CACHE_KEY), null);
+        assert.deepStrictEqual(form.cards, []);
+        assert.deepStrictEqual(form.allMerchants, DEFAULT_FREQUENT_MERCHANTS);
+        if (source === "outbox") {
+          assert.strictEqual(mockStorage.getItem(FALLBACK_STORAGE_KEY), pendingRaw);
+          assert.strictEqual(mockStorage.getItem(DLQ_FALLBACK_STORAGE_KEY), null);
+          assert.strictEqual((await getOutbox()).length, 1);
+        } else {
+          assert.strictEqual(mockStorage.getItem(DLQ_FALLBACK_STORAGE_KEY), failedRaw);
+          assert.strictEqual(mockStorage.getItem(FALLBACK_STORAGE_KEY), null);
+          assert.strictEqual((await getDeadLetterQueue()).length, 1);
+        }
+      } finally {
+        if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+        else Reflect.deleteProperty(globalThis, "confirm");
+      }
+    });
+  }
+
+  it("discards fallback outbox and dead-letter rows when discard is confirmed", async () => {
+    mockStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([pendingQueueItem()]));
+    mockStorage.setItem(DLQ_FALLBACK_STORAGE_KEY, JSON.stringify([failedQueueItem()]));
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Secret Card"]));
+    mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ cached: true }));
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.cards = ["Secret Card"];
+    form.allMerchants = ["Secret Cafe"];
+    form.frequentMerchants = ["Secret Cafe"];
+    form.recentTransactions = [recentMerchant()];
+    form.card = "Secret Card";
+    form.isCustomCard = false;
+    form.outboxCount = 1;
+    form.deadLetterCount = 1;
+    form.syncError = "Saved transactions will retry.";
+    form.queueError = "Unable to retry this transaction.";
+    form.pendingTransactions = [
+      {
+        id: "pending-1",
+        card: "Secret Card",
+        date: "2026-01-02",
+        created_at: "2026-01-02 00:00:00",
+      },
+    ];
+    form.openSettings();
+    form.settingsTokenInput = " ";
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => true });
+    try {
+      await form.saveToken();
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(ACTIVITY_CACHE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(FALLBACK_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(DLQ_FALLBACK_STORAGE_KEY), null);
+      assert.deepStrictEqual(await getOutbox(), []);
+      assert.deepStrictEqual(await getDeadLetterQueue(), []);
+      assert.deepStrictEqual(form.cards, []);
+      assert.strictEqual(form.card, "");
+      assert.strictEqual(form.outboxCount, 0);
+      assert.strictEqual(form.deadLetterCount, 0);
+      assert.strictEqual(form.syncError, "");
+      assert.strictEqual(form.queueError, "");
+      assert.deepStrictEqual(form.pendingTransactions, []);
+      assert.deepStrictEqual(form.recentTransactions, []);
+      assert.deepStrictEqual(form.frequentMerchants, DEFAULT_FREQUENT_MERCHANTS);
+      assert.deepStrictEqual(form.allMerchants, DEFAULT_FREQUENT_MERCHANTS);
+    } finally {
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+    }
+  });
+
+  it("keeps saved rows visible when a confirmed discard cannot open IndexedDB", async () => {
+    mockStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([pendingQueueItem()]));
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.outboxCount = 1;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        open: () => {
+          const request: { onerror?: (ev: unknown) => void; error?: Error } = {
+            error: new Error("IDB open blocked"),
+          };
+          setTimeout(() => request.onerror?.({}), 0);
+          return request;
+        },
+      },
+    });
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => true });
+    try {
+      await form.saveToken();
+      assert.strictEqual(form.outboxCount, 1);
+      assert.strictEqual(form.syncError, "Unable to discard saved transactions.");
+      assert.strictEqual(mockStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("pending-1"), true);
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    } finally {
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+    }
+  });
+
+  it("still removes the token when the device queue cannot be read", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.syncError = "Saved transactions will retry.";
+    form.queueError = "Unable to retry this transaction.";
+    form.openSettings();
+    form.settingsTokenInput = "";
+    // A single row never sorts. Two numeric timestamps make created_at.localeCompare throw.
+    await saveOutboxItem({ ...pendingQueueItem("a"), created_at: 1 as unknown as string });
+    await saveOutboxItem({ ...pendingQueueItem("b"), created_at: 2 as unknown as string });
+    let asked = false;
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", {
+      configurable: true,
+      value: () => {
+        asked = true;
+        return true;
+      },
+    });
+    try {
+      await form.saveToken();
+      assert.strictEqual(asked, false);
+      assert.strictEqual(form.token, "");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+      assert.strictEqual(form.syncError, "");
+      assert.strictEqual(form.queueError, "");
+    } finally {
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+      await clearOutbox();
+    }
+  });
+
+  it("does not restore merchant or card caches when a submission finishes after the token is cleared", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Secret Card"]));
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.allMerchants = ["Secret Cafe"];
+    form.cards = ["Secret Card"];
+    form.amountCents = 150;
+    form.card = "Secret Card";
+    form.merchant = "New Cafe";
+    form.openSettings();
+    form.settingsTokenInput = "";
+    const database = installPausableDatabase(2);
+    let releaseFetch = (): void => {};
+    let fetchStarted = (): void => {};
+    const fetchCalled = new Promise<void>((resolve) => {
+      fetchStarted = resolve;
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      new Promise<Response>((resolve) => {
+        fetchStarted();
+        releaseFetch = () => resolve(new Response("offline", { status: 503 }));
+      });
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => false });
+    try {
+      const submitting = form.submitTransaction();
+      await database.paused;
+      await form.saveToken();
+      database.releasePausedOpen();
+      assert.strictEqual(await submitting, true);
+      assert.strictEqual(form.allMerchants.includes("New Cafe"), false);
+      assert.deepStrictEqual(form.cards, []);
+      assert.strictEqual(form.isCustomCard, true);
+      assert.strictEqual(form.autoCustomCard, true);
+      assert.strictEqual(form.card, "");
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    } finally {
+      await fetchCalled;
+      releaseFetch();
+      await form.syncTask;
+      database.restore();
+      globalThis.fetch = originalFetch;
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+      await clearOutbox();
+    }
+  });
+
+  it("does not restore caches when a tokenless clear finishes during submission", async () => {
+    const form = intakeForm();
+    form.amountCents = 150;
+    form.card = "Cash";
+    form.merchant = "New Cafe";
+    form.allMerchants = ["Cafe"];
+    form.cards = [];
+    form.isCustomCard = true;
+    form.autoCustomCard = true;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    const database = installPausableDatabase(2);
+    let releaseFetch = (): void => {};
+    let fetchStarted = (): void => {};
+    const fetchCalled = new Promise<void>((resolve) => {
+      fetchStarted = resolve;
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      new Promise<Response>((resolve) => {
+        fetchStarted();
+        releaseFetch = () => resolve(new Response("offline", { status: 503 }));
+      });
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => false });
+    try {
+      const submitting = form.submitTransaction();
+      await database.paused;
+      await form.saveToken();
+      database.releasePausedOpen();
+      assert.strictEqual(await submitting, true);
+      assert.strictEqual(form.allMerchants.includes("New Cafe"), false);
+      assert.deepStrictEqual(form.cards, []);
+      assert.strictEqual(form.isCustomCard, true);
+      assert.strictEqual(form.autoCustomCard, true);
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+    } finally {
+      await fetchCalled;
+      releaseFetch();
+      await form.syncTask;
+      database.restore();
+      globalThis.fetch = originalFetch;
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+      await clearOutbox();
+    }
+  });
+
+  it("does not cache a submission while a purge is in progress", async () => {
+    const form = intakeForm();
+    form.amountCents = 150;
+    form.card = "Cash";
+    form.merchant = "New Cafe";
+    form.allMerchants = ["Cafe"];
+    const database = installPausableDatabase(2);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => Promise.resolve(new Response("offline", { status: 503 }));
+    try {
+      const submitting = form.submitTransaction();
+      await database.paused;
+      form.purgingToken = true;
+      database.releasePausedOpen();
+      assert.strictEqual(await submitting, true);
+      assert.strictEqual(form.allMerchants.includes("New Cafe"), false);
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+    } finally {
+      form.purgingToken = false;
+      await form.syncTask;
+      database.restore();
+      globalThis.fetch = originalFetch;
+      await clearOutbox();
+    }
+  });
+
+  it("does not rewrite the merchant cache when a response arrives after the token is cleared", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "old-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    const form = intakeForm();
+    form.token = "old-token";
+    form.allMerchants = ["Secret Cafe"];
+
+    const fetchResult = Promise.withResolvers<Response>();
+    const body = Promise.withResolvers<{ merchants: string[] }>();
+    let readBody = false;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => fetchResult.promise;
+    try {
+      const loading = form.loadFrequentMerchants();
+      fetchResult.resolve({
+        ok: true,
+        status: 200,
+        json: () => {
+          readBody = true;
+          return body.promise;
+        },
+      } as Response);
+      await Promise.resolve();
+      assert.strictEqual(readBody, true);
+
+      form.openSettings();
+      form.settingsTokenInput = "";
+      await form.saveToken();
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+
+      body.resolve({ merchants: ["Stale Market"] });
+      await loading;
+
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.deepStrictEqual(form.allMerchants, DEFAULT_FREQUENT_MERCHANTS);
+      assert.deepStrictEqual(form.frequentMerchants, DEFAULT_FREQUENT_MERCHANTS);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not restore account data when an in-flight sync finishes after the token is cleared", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([pendingQueueItem("tx-sync")]));
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.cards = [];
+    form.card = "";
+    const posted = Promise.withResolvers<Response>();
+    let fetches = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      fetches += 1;
+      return posted.promise;
+    };
+    try {
+      const syncing = form.syncPendingOutbox(true);
+      form.openSettings();
+      form.settingsTokenInput = "";
+      const saving = form.saveToken();
+      await form.syncPendingOutbox(true);
+      posted.resolve(
+        new Response(JSON.stringify({ ok: true, id: "tx-sync" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await syncing;
+      await saving;
+      assert.deepStrictEqual(form.cards, []);
+      assert.strictEqual(form.card, "");
+      assert.deepStrictEqual(form.recentTransactions, []);
+      assert.deepStrictEqual(form.cardHistoryTransactions, []);
+      assert.deepStrictEqual(form.recentlySyncedTransactions, []);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(fetches, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps a replacement token when it is saved while an earlier clear is waiting", async () => {
+    const pendingRaw = JSON.stringify([pendingQueueItem("tx-sync")]);
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(FALLBACK_STORAGE_KEY, pendingRaw);
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.cards = ["Amex Gold"];
+    const gate = Promise.withResolvers<SyncResult>();
+    form.syncTask = gate.promise;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ merchants: [], transactions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => true });
+    try {
+      form.openSettings();
+      form.settingsTokenInput = "";
+      const clearing = form.saveToken();
+      form.openSettings();
+      form.settingsTokenInput = "replacement-token";
+      const replacing = form.saveToken();
+      assert.strictEqual(form.isSettingsOpen, false);
+      assert.strictEqual(form.token, "replacement-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "replacement-token");
+      gate.resolve({ syncedCount: 0, failedCount: 0, unauthorized: false });
+      await clearing;
+      await replacing;
+      if (form.syncTask) {
+        await form.syncTask;
+      }
+      assert.strictEqual(form.token, "replacement-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "replacement-token");
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual((await getOutbox()).length, 1);
+      assert.strictEqual(form.purgingToken, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+    }
+  });
+
+  it("removes account caches before the purge waits for sync", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Amex Gold"]));
+    mockStorage.setItem(ACTIVITY_CACHE_KEY, JSON.stringify({ cached: true }));
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.merchant = "Secret Cafe";
+    form.customMerchantInput = "Secret Cafe";
+    form.merchantUserSelected = true;
+    form.authenticationFailed = true;
+    form.cards = ["Amex Gold"];
+    const gate = Promise.withResolvers<SyncResult>();
+    form.syncTask = gate.promise;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    const clearing = form.saveToken();
+    assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(ACTIVITY_CACHE_KEY), null);
+    assert.strictEqual(form.merchant, "");
+    assert.strictEqual(form.customMerchantInput, "");
+    assert.strictEqual(form.merchantUserSelected, false);
+    assert.strictEqual(form.authenticationFailed, false);
+    assert.deepStrictEqual(form.cards, []);
+    gate.resolve({ syncedCount: 0, failedCount: 0, unauthorized: false });
+    await clearing;
+    assert.strictEqual(form.purgingToken, false);
+  });
+
+  it("still purges caches when the in-flight sync rejects", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    const form = intakeForm();
+    form.token = "secret-token";
+    const failed = Promise.reject(new Error("sync failed"));
+    failed.catch(() => {});
+    form.syncTask = failed;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    await form.saveToken();
+    assert.strictEqual(form.token, "");
+    assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+    assert.strictEqual(form.purgingToken, false);
+  });
+
+  it("does not apply a token save that a newer save already replaced", async () => {
+    const form = intakeForm();
+    const gate = Promise.withResolvers<SyncResult>();
+    form.syncTask = gate.promise;
+    const originalFetch = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = (input) => {
+      urls.push(String(input));
+      return Promise.resolve(
+        new Response(JSON.stringify({ merchants: ["New Cafe"], transactions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+    try {
+      form.openSettings();
+      form.settingsTokenInput = "";
+      const clearing = form.saveToken();
+      form.openSettings();
+      form.settingsTokenInput = "first-token";
+      const first = form.saveToken();
+      form.openSettings();
+      form.settingsTokenInput = "second-token";
+      const second = form.saveToken();
+      gate.resolve({ syncedCount: 0, failedCount: 0, unauthorized: false });
+      await clearing;
+      await first;
+      await second;
+      if (form.syncTask) {
+        await form.syncTask;
+      }
+      assert.strictEqual(form.token, "second-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "second-token");
+      assert.deepStrictEqual(urls, ["/api/merchants?limit=100", "/api/transactions?limit=50"]);
+      assert.deepStrictEqual(form.frequentMerchants, ["New Cafe"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("applies a later token save when the earlier save rejects", async () => {
+    const form = intakeForm();
+    const failed = Promise.reject(new Error("save failed"));
+    failed.catch(() => {});
+    form.tokenSaveTask = failed;
+    form.openSettings();
+    form.settingsTokenInput = "replacement-token";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ merchants: [], transactions: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    try {
+      await form.saveToken();
+      if (form.syncTask) {
+        await form.syncTask;
+      }
+      assert.strictEqual(form.token, "replacement-token");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), "replacement-token");
+      assert.strictEqual(form.purgingToken, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not enqueue a transaction while a token purge is in progress", async () => {
+    const form = intakeForm();
+    form.purgingToken = true;
+    form.amountCents = 1250;
+    form.card = "Amex Gold";
+    form.merchant = "Cafe";
+    const accepted = await form.submitTransaction();
+    assert.strictEqual(accepted, false);
+    assert.strictEqual(form.amountCents, 1250);
+    assert.deepStrictEqual(await getOutbox(), []);
   });
 
   describe("intakeForm Theme and Appearance Settings", () => {

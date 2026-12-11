@@ -59,6 +59,7 @@ const DB_NAME = "snaptally_db";
 export const DB_VERSION = 2;
 export const STORE_NAME = "outbox";
 export const DLQ_STORE_NAME = "dead_letter_queue";
+const SYNC_LOCK_NAME = "snaptally-outbox-sync";
 export const FALLBACK_STORAGE_KEY = "snaptally_outbox_fallback";
 export const DLQ_FALLBACK_STORAGE_KEY = "snaptally_dlq_fallback";
 export const MAX_ROLLBACK_RETRIES = 10;
@@ -110,6 +111,7 @@ function openDatabase(): Promise<IDBDatabase> {
     }
 
     const request = indexedDB.open(DB_NAME, DB_VERSION);
+    let settled = false;
 
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -121,8 +123,26 @@ function openDatabase(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      if (settled) {
+        request.result.close();
+        return;
+      }
+      settled = true;
+      resolve(request.result);
+    };
+    request.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(request.error ?? new Error("IndexedDB open failed"));
+    };
+    // A stale tab that never closes would otherwise leave this promise, and any
+    // sync lock held around it, pending forever.
+    request.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("IndexedDB open blocked"));
+    };
   });
 }
 
@@ -538,6 +558,111 @@ export async function clearDeadLetterQueue(): Promise<void> {
 }
 
 /**
+ * Clears both queue stores in one transaction.
+ * Returns without throwing when IndexedDB is absent, because the fallback keys are the queue.
+ * Rejects when IndexedDB exists and the open or the commit fails, so those rows stay put.
+ */
+async function discardOpenQueues(): Promise<void> {
+  if (!isIndexedDBAvailable()) {
+    return;
+  }
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction([STORE_NAME, DLQ_STORE_NAME], "readwrite");
+      tx.objectStore(STORE_NAME).clear();
+      tx.objectStore(DLQ_STORE_NAME).clear();
+    } catch (error) {
+      db.close();
+      reject(error);
+      return;
+    }
+    const finish = (error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      db.close();
+      if (error) reject(error);
+      else resolve();
+    };
+    tx.oncomplete = () => {
+      finish();
+    };
+    tx.onabort = () => {
+      finish(tx.error ?? new Error("Discard transaction aborted"));
+    };
+    tx.onerror = () => {
+      finish(tx.error ?? new Error("Discard transaction aborted"));
+    };
+  });
+}
+
+function discardFallbackQueues(): void {
+  const queues: ReadonlyArray<{ key: string; clear: () => void }> = [
+    {
+      key: FALLBACK_STORAGE_KEY,
+      clear: () => {
+        memoryFallback = [];
+      },
+    },
+    {
+      key: DLQ_FALLBACK_STORAGE_KEY,
+      clear: () => {
+        memoryDlqFallback = [];
+      },
+    },
+  ];
+  let retained = false;
+  for (const queue of queues) {
+    try {
+      localStorage.removeItem(queue.key);
+    } catch {
+      // Removal can throw after the key is already gone. The read below decides.
+    }
+    try {
+      if (localStorage.getItem(queue.key) !== null) retained = true;
+      else queue.clear();
+    } catch {
+      // Storage is unreadable, so there is no row left to show.
+      queue.clear();
+    }
+  }
+  if (retained) {
+    throw new Error("Unable to remove saved transactions.");
+  }
+}
+
+/**
+ * Discards every local outbox and dead-letter row, including storage fallbacks.
+ * Both IndexedDB stores commit together, and the same lock sync uses keeps another
+ * tab's sync from writing a row back during that commit. Fallback keys are removed
+ * after the commit, or when IndexedDB is absent. A failed open, commit, or fallback
+ * removal leaves the saved rows and rejects.
+ */
+export async function discardLocalQueues(): Promise<void> {
+  const run = async (): Promise<void> => {
+    let committed = false;
+    try {
+      await discardOpenQueues();
+      committed = true;
+    } finally {
+      // Stop a retry that would post with no token, even when the rows are still there.
+      clearRetryTimer();
+      if (committed) {
+        setServerBackoff(0);
+        discardFallbackQueues();
+      }
+    }
+  };
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    await navigator.locks.request(SYNC_LOCK_NAME, run);
+    return;
+  }
+  await run();
+}
+
+/**
  * Restores a quarantined dead-letter transaction back to the active outbox for retry.
  */
 export async function requeueDeadLetterItem(id: string): Promise<void> {
@@ -607,7 +732,7 @@ export async function syncOutbox(options: SyncOptions = {}): Promise<SyncResult>
   isSyncInProgress = true;
   try {
     if (typeof navigator !== "undefined" && navigator.locks) {
-      return await navigator.locks.request("snaptally-outbox-sync", () => flushOutbox(options));
+      return await navigator.locks.request(SYNC_LOCK_NAME, () => flushOutbox(options));
     }
     // shortcut: Without Web Locks, sync is per-tab; add a lease if legacy multi-tab support is required.
     return await flushOutbox(options);

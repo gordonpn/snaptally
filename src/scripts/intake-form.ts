@@ -18,8 +18,12 @@ import {
   normalizeMerchant,
 } from "../utils/merchant-normalizer.ts";
 import {
+  clearRetryTimer,
   type DeadLetterItem,
+  DLQ_FALLBACK_STORAGE_KEY,
   deleteDeadLetterItem,
+  discardLocalQueues,
+  FALLBACK_STORAGE_KEY,
   getDeadLetterQueue,
   getOutbox,
   getOutboxCount,
@@ -54,6 +58,8 @@ export const CATEGORIES_BY_BUCKET = BUCKET_SUBCATEGORIES;
 export const TOKEN_STORAGE_KEY = "snaptally_api_token";
 export const CARDS_STORAGE_KEY = "snaptally_cards";
 export const MERCHANTS_STORAGE_KEY = "snaptally_merchants";
+// Same string as activity.ts. Kept here so intake does not import the Activity module.
+const ACTIVITY_CACHE_KEY = "snaptally_activity_cache";
 export const FX_RATES_STORAGE_KEY = "snaptally_fx_rates";
 export const THEME_STYLE_STORAGE_KEY = "snaptally_theme_style";
 export const COLOR_SCHEME_STORAGE_KEY = "snaptally_color_scheme";
@@ -271,6 +277,26 @@ function getUsageTransactions(
   return Array.from(map.values());
 }
 
+function fallbackQueueHasItems(key: string): boolean {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    const raw = localStorage.getItem(key);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) && parsed.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** True when IndexedDB or its localStorage fallback still holds a device queue row. */
+async function deviceHasUnsyncedTransactions(): Promise<boolean> {
+  const [pending, failed] = await Promise.all([getOutbox(), getDeadLetterQueue()]);
+  const fallbackPending = fallbackQueueHasItems(FALLBACK_STORAGE_KEY);
+  const fallbackFailed = fallbackQueueHasItems(DLQ_FALLBACK_STORAGE_KEY);
+  return pending.length > 0 || failed.length > 0 || fallbackPending || fallbackFailed;
+}
+
 /** Creates state and actions for local transaction entry and queue recovery. */
 export function intakeForm() {
   return {
@@ -354,6 +380,10 @@ export function intakeForm() {
     syncError: "",
     queueError: "",
     syncTask: undefined as Promise<SyncResult> | undefined,
+    tokenSaveTask: undefined as Promise<void> | undefined,
+    purgingToken: false,
+    // Bumped on every account-cache clear, including a clear that saves no new token.
+    purgeGeneration: 0,
     retryCount: getRetryCount,
 
     // Form status
@@ -1178,8 +1208,42 @@ export function intakeForm() {
       this.loadRecentTransactions();
     },
 
-    saveToken(): void {
+    clearStoredAccountCaches(): void {
+      this.purgeGeneration += 1;
+      this.authenticationFailed = false;
+      this.frequentMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
+      this.recentTransactions = [];
+      this.cardHistoryTransactions = [];
+      this.recentlySyncedTransactions = [];
+      this.allMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
+      this.cards = [];
+      this.card = "";
+      this.customCardInput = "";
+      this.isCustomCard = true;
+      this.autoCustomCard = true;
+      this.cardManuallySelected = false;
+      this.inferredCardBaseline = undefined;
+      this.merchant = "";
+      this.customMerchantInput = "";
+      this.merchantUserSelected = false;
+      this.merchantInferenceRequested = false;
+      this.isCustomMerchant = false;
+      this.inferredCategoryBaseline = undefined;
+      this.closeMerchantSuggestions();
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.removeItem(MERCHANTS_STORAGE_KEY);
+          localStorage.removeItem(CARDS_STORAGE_KEY);
+          localStorage.removeItem(ACTIVITY_CACHE_KEY);
+        }
+      } catch {
+        // Storage restricted or unavailable
+      }
+    },
+
+    async saveToken(): Promise<void> {
       const trimmed = this.settingsTokenInput.trim();
+      // Store before any wait so a reload keeps the token the user just saved.
       this.token = trimmed;
       try {
         if (typeof localStorage !== "undefined") {
@@ -1192,14 +1256,107 @@ export function intakeForm() {
       } catch {
         // Storage restricted or unavailable
       }
+      if (trimmed.length === 0) {
+        this.clearStoredAccountCaches();
+      }
       this.closeSettings();
-      if (this.hasToken) {
-        this.loadFrequentMerchants();
-        this.loadRecentTransactions();
-        this.syncPendingOutbox();
-      } else {
-        this.frequentMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
-        this.recentTransactions = [];
+
+      const previous = this.tokenSaveTask;
+      const task = (async () => {
+        if (previous) {
+          try {
+            await previous;
+          } catch {
+            // An earlier token save must not block this one.
+          }
+        }
+        if (this.token !== trimmed) {
+          return;
+        }
+        if (trimmed.length > 0) {
+          this.loadFrequentMerchants();
+          this.loadRecentTransactions();
+          this.syncPendingOutbox();
+          return;
+        }
+
+        this.purgingToken = true;
+        try {
+          let inFlightSync = this.syncTask;
+          while (inFlightSync) {
+            const waited = inFlightSync;
+            try {
+              await waited;
+            } catch {
+              // A failed in-flight sync must not block the local purge.
+            }
+            inFlightSync = this.syncTask === waited ? undefined : this.syncTask;
+          }
+
+          let discardQueues = false;
+          let queuesRemain = false;
+          if (this.token === trimmed) {
+            try {
+              if (await deviceHasUnsyncedTransactions()) {
+                queuesRemain = true;
+                if (this.token === trimmed) {
+                  discardQueues =
+                    confirm(
+                      "Permanently discard unsynced and failed transactions stored on this device? " +
+                        "Cancel keeps them on this device.",
+                    ) === true;
+                }
+              }
+            } catch {
+              // Storage restricted or unavailable
+            }
+          }
+          if (discardQueues) {
+            try {
+              await discardLocalQueues();
+              this.outboxCount = 0;
+              this.deadLetterCount = 0;
+              this.outboxItems = [];
+              this.deadLetterItems = [];
+              this.pendingTransactions = [];
+              queuesRemain = false;
+            } catch {
+              // The commit failed. Leave the stored rows visible.
+              this.syncError = "Unable to discard saved transactions.";
+            }
+          }
+          if (!queuesRemain) {
+            this.syncError = "";
+            this.queueError = "";
+          }
+          if (this.token === trimmed) {
+            // The drained sync may have scheduled a retry. There is no token left to send.
+            clearRetryTimer();
+          }
+
+          // Not gated on the cleared token. A sync that was already running can
+          // write cards back during the wait, and a replacement save waits for
+          // this task before it loads its own caches.
+          this.clearStoredAccountCaches();
+          try {
+            if (typeof localStorage !== "undefined" && this.token === trimmed) {
+              // A newer save may have stored its own token while this clear waited.
+              localStorage.removeItem(TOKEN_STORAGE_KEY);
+            }
+          } catch {
+            // Storage restricted or unavailable
+          }
+        } finally {
+          this.purgingToken = false;
+        }
+      })();
+      this.tokenSaveTask = task;
+      try {
+        await task;
+      } finally {
+        if (this.tokenSaveTask === task) {
+          this.tokenSaveTask = undefined;
+        }
       }
     },
 
@@ -1475,6 +1632,9 @@ export function intakeForm() {
 
     // Background sync
     async syncPendingOutbox(force = false): Promise<SyncResult> {
+      if (this.purgingToken) {
+        return { syncedCount: 0, failedCount: 0, unauthorized: false };
+      }
       const previous = this.syncTask;
       const task = (async () => {
         if (previous) await previous;
@@ -1496,6 +1656,9 @@ export function intakeForm() {
           token: this.token,
           force,
           onItemSynced: (item) => {
+            if (this.token !== requestToken) {
+              return;
+            }
             this.pendingTransactions = this.pendingTransactions.filter((t) => t.id !== item.id);
             // Prepend newly synced record to local recent feed
             const newTx: RecentTransaction = {
@@ -1557,8 +1720,8 @@ export function intakeForm() {
           },
         });
 
-        this.syncError = result.retryError ?? result.lastError ?? "";
         if (this.token === requestToken) {
+          this.syncError = result.retryError ?? result.lastError ?? "";
           if (result.unauthorized) this.authenticationFailed = true;
           else if (result.syncedCount > 0) this.authenticationFailed = false;
         }
@@ -1713,7 +1876,7 @@ export function intakeForm() {
 
     // Transaction submission with 0ms optimistic outbox write
     async submitTransaction(): Promise<boolean> {
-      if (this.loading) {
+      if (this.loading || this.purgingToken) {
         return false;
       }
       this.refreshUneditedDate();
@@ -1745,6 +1908,8 @@ export function intakeForm() {
       }
 
       this.loading = true;
+      const submittedToken = this.token;
+      const submittedPurgeGeneration = this.purgeGeneration;
       try {
         const isCredit = this.isNegative;
         const submittedCurrency = this.currency;
@@ -1821,8 +1986,13 @@ export function intakeForm() {
         this.resetDateToToday();
         this.closeMerchantSuggestions();
 
-        // Add merchant to local autocomplete cache
-        if (!this.allMerchants.includes(trimmedMerchant)) {
+        // A clear that finished during the outbox write must not refill account caches.
+        // Token text is not enough: a clear can save another empty token.
+        const accountStillCurrent =
+          this.token === submittedToken &&
+          this.purgeGeneration === submittedPurgeGeneration &&
+          !this.purgingToken;
+        if (accountStillCurrent && !this.allMerchants.includes(trimmedMerchant)) {
           this.allMerchants.push(trimmedMerchant);
           this.persistMerchants();
         }
@@ -1836,23 +2006,24 @@ export function intakeForm() {
         this.merchant = "";
         this.customMerchantInput = "";
 
-        const nextCards = this.cards.includes(trimmedCard)
-          ? [...this.cards]
-          : [trimmedCard, ...this.cards];
-        this.cards = sortCards(
-          nextCards,
-          getUsageTransactions(
-            this.pendingTransactions,
-            this.recentTransactions,
-            this.cardHistoryTransactions,
-          ),
-        );
-        this.persistCards();
-
-        this.isCustomCard = false;
-        this.autoCustomCard = false;
-        this.customCardInput = "";
-        this.card = this.cards[0] || "";
+        if (accountStillCurrent) {
+          const nextCards = this.cards.includes(trimmedCard)
+            ? [...this.cards]
+            : [trimmedCard, ...this.cards];
+          this.cards = sortCards(
+            nextCards,
+            getUsageTransactions(
+              this.pendingTransactions,
+              this.recentTransactions,
+              this.cardHistoryTransactions,
+            ),
+          );
+          this.persistCards();
+          this.isCustomCard = false;
+          this.autoCustomCard = false;
+          this.customCardInput = "";
+          this.card = this.cards[0] || "";
+        }
 
         // Local acceptance is complete; network work must not lock the next entry.
         this.loading = false;
