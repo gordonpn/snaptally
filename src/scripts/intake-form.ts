@@ -382,6 +382,8 @@ export function intakeForm() {
     syncTask: undefined as Promise<SyncResult> | undefined,
     tokenSaveTask: undefined as Promise<void> | undefined,
     purgingToken: false,
+    // Bumped on every account-cache clear, including a clear that saves no new token.
+    purgeGeneration: 0,
     retryCount: getRetryCount,
 
     // Form status
@@ -1207,6 +1209,7 @@ export function intakeForm() {
     },
 
     clearStoredAccountCaches(): void {
+      this.purgeGeneration += 1;
       this.authenticationFailed = false;
       this.frequentMerchants = [...DEFAULT_FREQUENT_MERCHANTS];
       this.recentTransactions = [];
@@ -1905,6 +1908,8 @@ export function intakeForm() {
       }
 
       this.loading = true;
+      const submittedToken = this.token;
+      const submittedPurgeGeneration = this.purgeGeneration;
       try {
         const isCredit = this.isNegative;
         const submittedCurrency = this.currency;
@@ -1981,8 +1986,13 @@ export function intakeForm() {
         this.resetDateToToday();
         this.closeMerchantSuggestions();
 
-        // Add merchant to local autocomplete cache
-        if (!this.allMerchants.includes(trimmedMerchant)) {
+        // A clear that finished during the outbox write must not refill account caches.
+        // Token text is not enough: a clear can save another empty token.
+        const accountStillCurrent =
+          this.token === submittedToken &&
+          this.purgeGeneration === submittedPurgeGeneration &&
+          !this.purgingToken;
+        if (accountStillCurrent && !this.allMerchants.includes(trimmedMerchant)) {
           this.allMerchants.push(trimmedMerchant);
           this.persistMerchants();
         }
@@ -1996,23 +2006,24 @@ export function intakeForm() {
         this.merchant = "";
         this.customMerchantInput = "";
 
-        const nextCards = this.cards.includes(trimmedCard)
-          ? [...this.cards]
-          : [trimmedCard, ...this.cards];
-        this.cards = sortCards(
-          nextCards,
-          getUsageTransactions(
-            this.pendingTransactions,
-            this.recentTransactions,
-            this.cardHistoryTransactions,
-          ),
-        );
-        this.persistCards();
-
-        this.isCustomCard = false;
-        this.autoCustomCard = false;
-        this.customCardInput = "";
-        this.card = this.cards[0] || "";
+        if (accountStillCurrent) {
+          const nextCards = this.cards.includes(trimmedCard)
+            ? [...this.cards]
+            : [trimmedCard, ...this.cards];
+          this.cards = sortCards(
+            nextCards,
+            getUsageTransactions(
+              this.pendingTransactions,
+              this.recentTransactions,
+              this.cardHistoryTransactions,
+            ),
+          );
+          this.persistCards();
+          this.isCustomCard = false;
+          this.autoCustomCard = false;
+          this.customCardInput = "";
+          this.card = this.cards[0] || "";
+        }
 
         // Local acceptance is complete; network work must not lock the next entry.
         this.loading = false;

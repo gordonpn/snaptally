@@ -599,14 +599,37 @@ async function discardOpenQueues(): Promise<void> {
 }
 
 function discardFallbackQueues(): void {
-  memoryFallback = [];
-  memoryDlqFallback = [];
-  for (const key of [FALLBACK_STORAGE_KEY, DLQ_FALLBACK_STORAGE_KEY]) {
+  const queues: ReadonlyArray<{ key: string; clear: () => void }> = [
+    {
+      key: FALLBACK_STORAGE_KEY,
+      clear: () => {
+        memoryFallback = [];
+      },
+    },
+    {
+      key: DLQ_FALLBACK_STORAGE_KEY,
+      clear: () => {
+        memoryDlqFallback = [];
+      },
+    },
+  ];
+  let retained = false;
+  for (const queue of queues) {
     try {
-      localStorage.removeItem(key);
+      localStorage.removeItem(queue.key);
     } catch {
-      // Storage restricted or unavailable
+      // Removal can throw after the key is already gone. The read below decides.
     }
+    try {
+      if (localStorage.getItem(queue.key) !== null) retained = true;
+      else queue.clear();
+    } catch {
+      // Storage is unreadable, so there is no row left to show.
+      queue.clear();
+    }
+  }
+  if (retained) {
+    throw new Error("Unable to remove saved transactions.");
   }
 }
 
@@ -614,7 +637,8 @@ function discardFallbackQueues(): void {
  * Discards every local outbox and dead-letter row, including storage fallbacks.
  * Both IndexedDB stores commit together, and the same lock sync uses keeps another
  * tab's sync from writing a row back during that commit. Fallback keys are removed
- * after the commit, or when IndexedDB is absent. A failed open or commit leaves them.
+ * after the commit, or when IndexedDB is absent. A failed open, commit, or fallback
+ * removal leaves the saved rows and rejects.
  */
 export async function discardLocalQueues(): Promise<void> {
   const run = async (): Promise<void> => {

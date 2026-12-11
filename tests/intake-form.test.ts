@@ -28,6 +28,7 @@ import {
   getDeadLetterQueue,
   getOutbox,
   type SyncResult,
+  saveOutboxItem,
   type TransactionCurrency,
 } from "../src/scripts/outbox.ts";
 
@@ -108,6 +109,126 @@ function failedQueueItem(id = "failed-1") {
     error_reason: "network",
     failed_at: "2026-10-02T00:00:00.000Z",
     retry_count: 1,
+  };
+}
+
+function installPausableDatabase(pauseOnOpen: number): {
+  paused: Promise<void>;
+  releasePausedOpen: () => void;
+  restore: () => void;
+} {
+  const stores = new Map<string, Map<string, { id: string }>>();
+  let opens = 0;
+  let releasePausedOpen = (): void => {};
+  let markPaused = (): void => {};
+  const paused = new Promise<void>((resolve) => {
+    markPaused = resolve;
+  });
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open(): { result: unknown; onsuccess?: () => void } {
+        opens += 1;
+        const request: { result: unknown; onsuccess?: () => void } = {
+          result: {
+            close(): void {},
+            objectStoreNames: { contains: () => true },
+            transaction(names: string | string[]) {
+              const selected = typeof names === "string" ? [names] : names;
+              for (const name of selected) {
+                if (!stores.has(name)) stores.set(name, new Map());
+              }
+              const tx: { oncomplete: (() => void) | null } = { oncomplete: null };
+              let pending = 0;
+              const finish = (): void => {
+                pending -= 1;
+                if (pending === 0) queueMicrotask(() => tx.oncomplete?.());
+              };
+              return {
+                get oncomplete() {
+                  return tx.oncomplete;
+                },
+                set oncomplete(value: (() => void) | null) {
+                  tx.oncomplete = value;
+                },
+                onabort: null,
+                onerror: null,
+                error: null,
+                objectStore(name: string) {
+                  const store = stores.get(name);
+                  if (!store) throw new Error(`Store outside transaction: ${name}`);
+                  return {
+                    put(item: { id: string }) {
+                      pending += 1;
+                      const req: { onsuccess?: () => void } = {};
+                      queueMicrotask(() => {
+                        store.set(item.id, item);
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                    getAll() {
+                      pending += 1;
+                      const req: { result: unknown[]; onsuccess?: () => void } = {
+                        result: [...store.values()],
+                      };
+                      queueMicrotask(() => {
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                    clear() {
+                      pending += 1;
+                      const req: { onsuccess?: () => void } = {};
+                      queueMicrotask(() => {
+                        store.clear();
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                    delete(id: string) {
+                      pending += 1;
+                      const req: { onsuccess?: () => void } = {};
+                      queueMicrotask(() => {
+                        store.delete(id);
+                        req.onsuccess?.();
+                        finish();
+                      });
+                      return req;
+                    },
+                  };
+                },
+              };
+            },
+          },
+        };
+        const fire = (): void => {
+          request.onsuccess?.();
+        };
+        if (opens === pauseOnOpen) {
+          releasePausedOpen = fire;
+          markPaused();
+        } else {
+          queueMicrotask(fire);
+        }
+        return request;
+      },
+    },
+  });
+
+  return {
+    paused,
+    releasePausedOpen: () => releasePausedOpen(),
+    restore() {
+      if (original) Object.defineProperty(globalThis, "indexedDB", original);
+      else Reflect.deleteProperty(globalThis, "indexedDB");
+    },
   };
 }
 
@@ -1269,6 +1390,169 @@ describe("intakeForm Token Persistence (Scenario 3)", () => {
       });
       if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
       else Reflect.deleteProperty(globalThis, "confirm");
+    }
+  });
+
+  it("still removes the token when the device queue cannot be read", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.syncError = "Saved transactions will retry.";
+    form.queueError = "Unable to retry this transaction.";
+    form.openSettings();
+    form.settingsTokenInput = "";
+    // A single row never sorts. Two numeric timestamps make created_at.localeCompare throw.
+    await saveOutboxItem({ ...pendingQueueItem("a"), created_at: 1 as unknown as string });
+    await saveOutboxItem({ ...pendingQueueItem("b"), created_at: 2 as unknown as string });
+    let asked = false;
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", {
+      configurable: true,
+      value: () => {
+        asked = true;
+        return true;
+      },
+    });
+    try {
+      await form.saveToken();
+      assert.strictEqual(asked, false);
+      assert.strictEqual(form.token, "");
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+      assert.strictEqual(form.syncError, "");
+      assert.strictEqual(form.queueError, "");
+    } finally {
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+      await clearOutbox();
+    }
+  });
+
+  it("does not restore merchant or card caches when a submission finishes after the token is cleared", async () => {
+    mockStorage.setItem(TOKEN_STORAGE_KEY, "secret-token");
+    mockStorage.setItem(MERCHANTS_STORAGE_KEY, JSON.stringify(["Secret Cafe"]));
+    mockStorage.setItem(CARDS_STORAGE_KEY, JSON.stringify(["Secret Card"]));
+    const form = intakeForm();
+    form.token = "secret-token";
+    form.allMerchants = ["Secret Cafe"];
+    form.cards = ["Secret Card"];
+    form.amountCents = 150;
+    form.card = "Secret Card";
+    form.merchant = "New Cafe";
+    form.openSettings();
+    form.settingsTokenInput = "";
+    const database = installPausableDatabase(2);
+    let releaseFetch = (): void => {};
+    let fetchStarted = (): void => {};
+    const fetchCalled = new Promise<void>((resolve) => {
+      fetchStarted = resolve;
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      new Promise<Response>((resolve) => {
+        fetchStarted();
+        releaseFetch = () => resolve(new Response("offline", { status: 503 }));
+      });
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => false });
+    try {
+      const submitting = form.submitTransaction();
+      await database.paused;
+      await form.saveToken();
+      database.releasePausedOpen();
+      assert.strictEqual(await submitting, true);
+      assert.strictEqual(form.allMerchants.includes("New Cafe"), false);
+      assert.deepStrictEqual(form.cards, []);
+      assert.strictEqual(form.isCustomCard, true);
+      assert.strictEqual(form.autoCustomCard, true);
+      assert.strictEqual(form.card, "");
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(TOKEN_STORAGE_KEY), null);
+    } finally {
+      await fetchCalled;
+      releaseFetch();
+      await form.syncTask;
+      database.restore();
+      globalThis.fetch = originalFetch;
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+      await clearOutbox();
+    }
+  });
+
+  it("does not restore caches when a tokenless clear finishes during submission", async () => {
+    const form = intakeForm();
+    form.amountCents = 150;
+    form.card = "Cash";
+    form.merchant = "New Cafe";
+    form.allMerchants = ["Cafe"];
+    form.cards = [];
+    form.isCustomCard = true;
+    form.autoCustomCard = true;
+    form.openSettings();
+    form.settingsTokenInput = "";
+    const database = installPausableDatabase(2);
+    let releaseFetch = (): void => {};
+    let fetchStarted = (): void => {};
+    const fetchCalled = new Promise<void>((resolve) => {
+      fetchStarted = resolve;
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () =>
+      new Promise<Response>((resolve) => {
+        fetchStarted();
+        releaseFetch = () => resolve(new Response("offline", { status: 503 }));
+      });
+    const previousConfirm = Object.getOwnPropertyDescriptor(globalThis, "confirm");
+    Object.defineProperty(globalThis, "confirm", { configurable: true, value: () => false });
+    try {
+      const submitting = form.submitTransaction();
+      await database.paused;
+      await form.saveToken();
+      database.releasePausedOpen();
+      assert.strictEqual(await submitting, true);
+      assert.strictEqual(form.allMerchants.includes("New Cafe"), false);
+      assert.deepStrictEqual(form.cards, []);
+      assert.strictEqual(form.isCustomCard, true);
+      assert.strictEqual(form.autoCustomCard, true);
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+    } finally {
+      await fetchCalled;
+      releaseFetch();
+      await form.syncTask;
+      database.restore();
+      globalThis.fetch = originalFetch;
+      if (previousConfirm) Object.defineProperty(globalThis, "confirm", previousConfirm);
+      else Reflect.deleteProperty(globalThis, "confirm");
+      await clearOutbox();
+    }
+  });
+
+  it("does not cache a submission while a purge is in progress", async () => {
+    const form = intakeForm();
+    form.amountCents = 150;
+    form.card = "Cash";
+    form.merchant = "New Cafe";
+    form.allMerchants = ["Cafe"];
+    const database = installPausableDatabase(2);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => Promise.resolve(new Response("offline", { status: 503 }));
+    try {
+      const submitting = form.submitTransaction();
+      await database.paused;
+      form.purgingToken = true;
+      database.releasePausedOpen();
+      assert.strictEqual(await submitting, true);
+      assert.strictEqual(form.allMerchants.includes("New Cafe"), false);
+      assert.strictEqual(mockStorage.getItem(MERCHANTS_STORAGE_KEY), null);
+      assert.strictEqual(mockStorage.getItem(CARDS_STORAGE_KEY), null);
+    } finally {
+      form.purgingToken = false;
+      await form.syncTask;
+      database.restore();
+      globalThis.fetch = originalFetch;
+      await clearOutbox();
     }
   });
 

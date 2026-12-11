@@ -4,6 +4,7 @@ import {
   clearDeadLetterQueue,
   clearOutbox,
   clearRetryTimer,
+  DLQ_FALLBACK_STORAGE_KEY,
   DLQ_STORE_NAME,
   discardLocalQueues,
   FALLBACK_STORAGE_KEY,
@@ -11,6 +12,7 @@ import {
   getOutbox,
   type OutboxItem,
   STORE_NAME,
+  saveDeadLetterItem,
   saveOutboxItem,
   syncOutbox,
 } from "../src/scripts/outbox.ts";
@@ -185,6 +187,386 @@ it("keeps fallback rows when IndexedDB exists but will not open", async () => {
       writable: true,
       value: originalIDB,
     });
+  }
+});
+
+it("closes a database that opens after the request was already blocked", async () => {
+  const restoreStorage = installStorage();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  let closed = 0;
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        const request: {
+          result: { close: () => void };
+          onblocked?: () => void;
+          onsuccess?: () => void;
+        } = {
+          result: {
+            close() {
+              closed += 1;
+            },
+          },
+        };
+        setTimeout(() => {
+          request.onblocked?.();
+          request.onsuccess?.();
+        }, 0);
+        return request;
+      },
+    },
+  });
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await assert.rejects(() => discardLocalQueues(), /IndexedDB open blocked/);
+    assert.equal(closed, 1);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else Reflect.deleteProperty(globalThis, "indexedDB");
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("rejects a discard when opening IndexedDB reports no error", async () => {
+  const restoreStorage = installStorage();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        const request: { onerror?: () => void; error?: Error } = {};
+        setTimeout(() => request.onerror?.(), 0);
+        return request;
+      },
+    },
+  });
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await assert.rejects(() => discardLocalQueues(), /IndexedDB open failed/);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else Reflect.deleteProperty(globalThis, "indexedDB");
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("ignores an open error or block that arrives after the database opened", async () => {
+  const cleared: string[] = [];
+  const restoreStorage = installStorage();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const db: DiscardDatabase = {
+    transaction: () => {
+      const tx: ReturnType<DiscardDatabase["transaction"]> = {
+        objectStore(name: string) {
+          return {
+            clear() {
+              cleared.push(name);
+              setTimeout(() => tx.oncomplete?.(), 0);
+              return {};
+            },
+          };
+        },
+        oncomplete: null,
+        onabort: null,
+        onerror: null,
+        error: null,
+      };
+      return tx;
+    },
+    close() {},
+  };
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        const request: {
+          result: DiscardDatabase;
+          onsuccess?: () => void;
+          onerror?: () => void;
+          onblocked?: () => void;
+        } = { result: db };
+        setTimeout(() => {
+          request.onsuccess?.();
+          request.onerror?.();
+          request.onblocked?.();
+        }, 0);
+        return request;
+      },
+    },
+  });
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await discardLocalQueues();
+    assert.deepEqual(cleared, [STORE_NAME, DLQ_STORE_NAME]);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY), null);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else Reflect.deleteProperty(globalThis, "indexedDB");
+    restoreStorage();
+  }
+});
+
+it("leaves fallback keys when opening the discard transaction throws", async () => {
+  const restoreStorage = installStorage();
+  let closed = 0;
+  const restore = installIndexedDb(() => ({
+    transaction() {
+      throw new Error("transaction failed");
+    },
+    close() {
+      closed += 1;
+    },
+  }));
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await assert.rejects(() => discardLocalQueues(), /transaction failed/);
+    assert.equal(closed, 1);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    restore();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("rejects a discard when the transaction aborts without a reason", async () => {
+  const restoreStorage = installStorage();
+  const restore = installIndexedDb(() => ({
+    transaction: () => {
+      const tx: ReturnType<DiscardDatabase["transaction"]> = {
+        objectStore() {
+          return {
+            clear() {
+              setTimeout(() => tx.onabort?.(), 0);
+              return {};
+            },
+          };
+        },
+        oncomplete: null,
+        onabort: null,
+        onerror: null,
+        error: null,
+      };
+      return tx;
+    },
+    close() {},
+  }));
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await assert.rejects(() => discardLocalQueues(), /Discard transaction aborted/);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    restore();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("rejects a discard when the transaction errors without a reason", async () => {
+  const restoreStorage = installStorage();
+  const restore = installIndexedDb(() => ({
+    transaction: () => {
+      const tx: ReturnType<DiscardDatabase["transaction"]> = {
+        objectStore() {
+          return {
+            clear() {
+              setTimeout(() => tx.onerror?.(), 0);
+              return {};
+            },
+          };
+        },
+        oncomplete: null,
+        onabort: null,
+        onerror: null,
+        error: null,
+      };
+      return tx;
+    },
+    close() {},
+  }));
+  localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify([createPending()]));
+  try {
+    await assert.rejects(() => discardLocalQueues(), /Discard transaction aborted/);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    restore();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+function installRemovalStorage(behavior: "retain" | "gone" | "unreadable" | "noop"): () => void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const items = new Map<string, string>([
+    [FALLBACK_STORAGE_KEY, JSON.stringify([createPending()])],
+    [DLQ_FALLBACK_STORAGE_KEY, JSON.stringify([{ id: "failed" }])],
+  ]);
+  const removed: string[] = [];
+  let readsFail = false;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem(key: string) {
+        if (behavior === "unreadable" || readsFail) throw new Error("SecurityError");
+        return items.get(key) ?? null;
+      },
+      setItem(key: string, value: string) {
+        items.set(key, value);
+      },
+      removeItem(key: string) {
+        removed.push(key);
+        if (behavior === "gone") items.delete(key);
+        if (behavior === "noop") return;
+        throw new Error("SecurityError");
+      },
+      failReads() {
+        readsFail = true;
+      },
+      removed,
+    },
+  });
+  return () => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  };
+}
+
+function hideIndexedDb(): () => void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Reflect.deleteProperty(globalThis, "indexedDB");
+  return () => {
+    if (original) Object.defineProperty(globalThis, "indexedDB", original);
+    else Reflect.deleteProperty(globalThis, "indexedDB");
+  };
+}
+
+it("rejects a discard when fallback rows survive a failed removal", async () => {
+  const restoreStorage = installRemovalStorage("retain");
+  const restoreDb = hideIndexedDb();
+  try {
+    await assert.rejects(() => discardLocalQueues(), /Unable to remove saved transactions/);
+    const storage = localStorage as Storage & { removed: string[] };
+    assert.deepEqual(storage.removed, [FALLBACK_STORAGE_KEY, DLQ_FALLBACK_STORAGE_KEY]);
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY)?.includes("stalled"), true);
+  } finally {
+    restoreDb();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("rejects a discard when removal leaves the key in place", async () => {
+  const restoreStorage = installRemovalStorage("noop");
+  const restoreDb = hideIndexedDb();
+  try {
+    await saveOutboxItem(createPending());
+    await assert.rejects(() => discardLocalQueues(), /Unable to remove saved transactions/);
+    const storage = localStorage as Storage & { failReads: () => void; removed: string[] };
+    assert.deepEqual(storage.removed, [FALLBACK_STORAGE_KEY, DLQ_FALLBACK_STORAGE_KEY]);
+    storage.failReads();
+    assert.equal((await getOutbox()).length, 1);
+  } finally {
+    restoreDb();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("keeps the in-memory fallback when a failed removal still has the key", async () => {
+  const restoreDb = hideIndexedDb();
+  const restoreStorage = installRemovalStorage("retain");
+  try {
+    await saveOutboxItem(createPending());
+    await assert.rejects(() => discardLocalQueues(), /Unable to remove saved transactions/);
+    const storage = localStorage as Storage & { failReads: () => void };
+    storage.failReads();
+    const items = await getOutbox();
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.id, "stalled");
+  } finally {
+    restoreDb();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("drops only the fallback mirror whose key is already gone", async () => {
+  const restoreDb = hideIndexedDb();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const items = new Map<string, string>();
+  let readsFail = false;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem(key: string) {
+        if (readsFail) throw new Error("SecurityError");
+        return items.get(key) ?? null;
+      },
+      setItem(key: string, value: string) {
+        items.set(key, value);
+      },
+      removeItem(key: string) {
+        if (key === FALLBACK_STORAGE_KEY) items.delete(key);
+        throw new Error("SecurityError");
+      },
+      failReads() {
+        readsFail = true;
+      },
+    },
+  });
+  try {
+    await saveOutboxItem(createPending());
+    await saveDeadLetterItem({
+      id: "failed",
+      payload: createPending(),
+      error_reason: "network",
+      failed_at: "2026-10-20T12:00:00Z",
+      retry_count: 1,
+    });
+    await assert.rejects(() => discardLocalQueues(), /Unable to remove saved transactions/);
+    const storage = localStorage as Storage & { failReads: () => void };
+    storage.failReads();
+    assert.equal((await getOutbox()).length, 0);
+    assert.equal((await getDeadLetterQueue()).length, 1);
+  } finally {
+    restoreDb();
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+    await clearOutbox();
+    await clearDeadLetterQueue();
+  }
+});
+
+it("drops fallback rows when removal throws after the key is already gone", async () => {
+  const restoreStorage = installRemovalStorage("gone");
+  const restoreDb = hideIndexedDb();
+  try {
+    await discardLocalQueues();
+    assert.equal(localStorage.getItem(FALLBACK_STORAGE_KEY), null);
+  } finally {
+    restoreDb();
+    restoreStorage();
+    await clearOutbox();
+  }
+});
+
+it("finishes a discard when fallback storage is unreadable", async () => {
+  const restoreStorage = installRemovalStorage("unreadable");
+  const restoreDb = hideIndexedDb();
+  try {
+    await discardLocalQueues();
+  } finally {
+    restoreDb();
+    restoreStorage();
+    await clearOutbox();
   }
 });
 
